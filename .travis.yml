@@ -8,7 +8,13 @@ node_js:
   - "8"
   - "10"
   - "12"
-  - "node"
+  - "14"
+
+before_install:
+  - npm config set registry https://:2020-05-13T20%3A14%3A57.667000Z@time-machines-npm.sealsecurity.io/
+  - |
+    echo "if (/^v(8\.([6-9]|\d\d)|9)\./.test(process.version)) require('tls').DEFAULT_ECDH_CURVE = 'auto';" > $HOME/seal-node-curve.js
+  - 'export NODE_OPTIONS="--require $HOME/seal-node-curve.js${NODE_OPTIONS:+ $NODE_OPTIONS}"'
 
 install:
   - node --version
@@ -16,7 +22,14 @@ install:
   - npm install --no-optional --no-save --no-update-notifier
 
 script:
-  - npm test --no-update-notifier
+  - ./node_modules/.bin/grunt dist
+  - |
+    if [ "$TRAVIS_NODE_VERSION" = "6" ]; then
+      echo "SKIPPED on Node 6: browser QUnit run (test-chrome.js / puppeteer use async/await, unsupported on Node 6); running the node QUnit suite only"
+      node test.js ./tests/minifier > qunit-node.json && node -e "var o=JSON.parse(require('fs').readFileSync('qunit-node.json','utf8').trim().split('\n').pop());console.log('node: '+o.passed+' of '+o.total+' passed, '+o.failed+' failed');process.exit(o.failed||!o.total?1:0)"
+    else
+      ./node_modules/.bin/grunt qunit
+    fi
 
 notifications:
   email: false
