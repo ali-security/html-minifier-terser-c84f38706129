@@ -83,6 +83,13 @@ var fillAttrs = makeMap('checked,compact,declare,defer,disabled,ismap,multiple,n
 // Special Elements (can contain anything)
 var special = makeMap('script,style');
 
+// Elements whose content is markup to the parser but text to browsers (to those with scripting,
+// in the case of `noscript`), which end them at the first end tag of their name, wherever it stands
+var fallback = makeMap('noembed,noframes,noscript');
+
+// A `<` browsers read as the start of a tag, an end tag, a comment, a doctype, or the like
+var markupStart = /^<[a-zA-Z!?/]/;
+
 // HTML5 tags https://html.spec.whatwg.org/multipage/indices.html#elements-3
 // Phrasing Content https://html.spec.whatwg.org/multipage/dom.html#phrasing-content
 var nonPhrasing = makeMap('address,article,aside,base,blockquote,body,caption,col,colgroup,dd,details,dialog,div,dl,dt,fieldset,figcaption,figure,footer,form,h1,h2,h3,h4,h5,h6,head,header,hgroup,hr,html,legend,li,menuitem,meta,ol,optgroup,option,param,rp,rt,source,style,summary,tbody,td,tfoot,th,thead,title,tr,track,ul');
@@ -120,8 +127,22 @@ function HTMLParser(html, handler) {
   var stack = [], lastTag;
   var attribute = attrForHandler(handler);
   var last, prevTag, nextTag;
+  // Where in the input what is parsed now starts
+  var fullHtml = html, index = 0;
+  // Where browsers end the `noscript`, `noframes`, or `noembed` element last entered: at the
+  // first end tag of that name, also within comments, raw text, or attribute values (-1 before
+  // the first), and where that element stands in `stack`
+  var fallbackTag = '', fallbackEnd = -1, fallbackIndex = -1;
+  // Whether the rest of the input was kept as written
+  var kept = false;
   while (html) {
     last = html;
+    var nextIndex = fullHtml.length - html.length;
+    // An end tag within a tag is not written as such, so the next one counts
+    if (index < fallbackEnd && nextIndex > fallbackEnd) {
+      fallbackEnd = findFallbackEnd(nextIndex);
+    }
+    index = nextIndex;
     // Make sure we're not in a script or style element
     if (!lastTag || !special(lastTag)) {
       var textEnd = html.indexOf('<');
@@ -131,6 +152,9 @@ function HTMLParser(html, handler) {
           var commentEnd = html.indexOf('-->');
 
           if (commentEnd >= 0) {
+            if (keepsRest(index + commentEnd + 3)) {
+              break;
+            }
             if (handler.comment) {
               handler.comment(html.substring(4, commentEnd));
             }
@@ -145,6 +169,9 @@ function HTMLParser(html, handler) {
           var conditionalEnd = html.indexOf(']>');
 
           if (conditionalEnd >= 0) {
+            if (keepsRest(index + conditionalEnd + 2)) {
+              break;
+            }
             if (handler.comment) {
               handler.comment(html.substring(2, conditionalEnd + 1), true /* non-standard */);
             }
@@ -157,6 +184,9 @@ function HTMLParser(html, handler) {
         // Doctype:
         var doctypeMatch = html.match(doctype);
         if (doctypeMatch) {
+          if (keepsRest(index + doctypeMatch[0].length)) {
+            break;
+          }
           if (handler.doctype) {
             handler.doctype(doctypeMatch[0]);
           }
@@ -185,6 +215,13 @@ function HTMLParser(html, handler) {
 
         // Treat `<` as text
         if (handler.continueOnParseError) {
+          // Unless browsers read it as the start of markup, as changing what follows it, or
+          // writing it as text, could bring to life what they read as part of that markup
+          if (handler.rest && markupStart.test(html)) {
+            warn(index, 'as the markup there cannot be parsed');
+            keepRest();
+            break;
+          }
           textEnd = html.indexOf('<', 1);
         }
       }
@@ -222,6 +259,10 @@ function HTMLParser(html, handler) {
     else {
       var stackedTag = lastTag.toLowerCase();
       var reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('([\\s\\S]*?)</' + stackedTag + '[^>]*>', 'i'));
+      var rawText = reStackedTag.exec(html);
+      if (keepsRest(index + (rawText ? rawText[1].length : html.length))) {
+        break;
+      }
 
       html = html.replace(reStackedTag, function(all, text) {
         if (stackedTag !== 'script' && stackedTag !== 'style' && stackedTag !== 'noscript') {
@@ -247,7 +288,43 @@ function HTMLParser(html, handler) {
 
   if (!handler.partialMarkup) {
     // Clean up any remaining tags
+    index = fullHtml.length;
     parseEndTag();
+  }
+
+  function findFallbackEnd(from) {
+    var pattern = new RegExp('</' + fallbackTag + '[ \\t\\n\\f\\r/>]', 'gi');
+    pattern.lastIndex = from;
+    var match = pattern.exec(fullHtml);
+    return match ? match.index : fullHtml.length;
+  }
+
+  function warn(pos, reason) {
+    if (handler.warn) {
+      var lineStart = fullHtml.lastIndexOf('\n', pos - 1);
+      var line = fullHtml.slice(0, pos).split('\n').length;
+      handler.warn('Kept everything from line ' + line + ', column ' + (pos - lineStart) + ' as written, ' + reason);
+    }
+  }
+
+  // Keeps the rest of the input as written, without end tags for what is open
+  function keepRest() {
+    handler.rest(fullHtml.slice(index));
+    html = '';
+    stack.length = 0;
+    lastTag = '';
+    kept = true;
+  }
+
+  // Where markup up to `end` that isn't a tag holds the end tag browsers go by, they read what
+  // follows in another place than the parser does, so that only the source is safe to write
+  function keepsRest(end) {
+    if (!handler.rest || end <= fallbackEnd || index > fallbackEnd) {
+      return false;
+    }
+    warn(fallbackEnd, 'as browsers end the `' + fallbackTag + '` element there');
+    keepRest();
+    return true;
   }
 
   function parseStartTag(input) {
@@ -313,7 +390,19 @@ function HTMLParser(html, handler) {
       parseEndTag('', tagName);
     }
 
-    var unary = empty(tagName) || tagName === 'html' && lastTag === 'head' || !!unarySlash;
+    if (kept) {
+      return;
+    }
+
+    // Browsers read the content of these as text even after `/>`
+    var isFallback = fallback(tagName);
+    var unary = empty(tagName) || tagName === 'html' && lastTag === 'head' || !!unarySlash && !isFallback;
+
+    if (isFallback && handler.rest && index > fallbackEnd) {
+      fallbackTag = tagName.toLowerCase();
+      fallbackEnd = findFallbackEnd(fullHtml.length - html.length);
+      fallbackIndex = stack.length;
+    }
 
     var attrs = match.attrs.map(function(args) {
       var name, value, customOpen, customClose, customAssign, quote;
@@ -405,6 +494,14 @@ function HTMLParser(html, handler) {
     }
 
     if (pos >= 0) {
+      // Closing a `noscript` element or the like before its own end tag would make markup of
+      // what browsers read as its content
+      if (pos <= fallbackIndex && fallbackIndex < stack.length && index < fallbackEnd) {
+        warn(index, 'as it would end the `' + fallbackTag + '` element before browsers do');
+        keepRest();
+        return;
+      }
+
       // Close all the open elements, up the stack
       for (var i = stack.length - 1; i >= pos; i--) {
         if (handler.end) {
@@ -415,6 +512,9 @@ function HTMLParser(html, handler) {
       // Remove the open elements from the stack
       stack.length = pos;
       lastTag = pos && stack[pos - 1].tag;
+      if (fallbackIndex >= pos) {
+        fallbackIndex = -1;
+      }
     }
     else if (tagName.toLowerCase() === 'br') {
       if (handler.start) {
@@ -428,6 +528,9 @@ function HTMLParser(html, handler) {
       if (handler.end) {
         handler.end(tagName, []);
       }
+    }
+    else if (handler.strayEnd) {
+      handler.strayEnd(tagName);
     }
   }
 }

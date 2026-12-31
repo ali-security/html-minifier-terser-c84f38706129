@@ -474,11 +474,20 @@ function cleanConditionalComment(comment, options) {
 // A tag name ends at whitespace, a slash, or the closing bracket, so `</scriptx>` names a
 // different element and leaves the body running
 var RE_SCRIPT_END = /<\/script(?=[\s/>])/i;
-// The `<` of a `style` end tag in CSS, which only decoded escapes can have put there
-var RE_STYLE_END = /<(?=\/style[\s/>])/i;
+// The `<` of an end tag in CSS that ends the `style` element, or a fallback element around it,
+// which only decoded escapes can have put there
+var RE_STYLE_END = /<(?=\/(?:style|noscript|noframes|noembed)[\s/>])/i;
+// The `<` of an end tag of `fallbackTags`, whose content is markup to the minifier but text to
+// browsers, which end the element at that tag even within an attribute value or a script
+var RE_FALLBACK_END = /<(?=\/(?:noscript|noframes|noembed)[\s/>])/gi;
+var fallbackTags = createMapFromString('noembed,noframes,noscript');
+// Text whose first `<` that browsers read as the start of a tag or the like leaves no attribute
+// value or comment open, which would take in more than what is up to the next `>`
+var RE_TAG_OPEN = /^(?:[^<]|<(?![a-z!/?]))*<(?=[a-z!/?])(?!!--)(?:[^=]|=\s*(?:"[^"]*"|'[^']*')|=(?!\s*["']))*$/i;
 
-// Whether content would end the `script` or `style` element holding it, or,
-// by way of `<script` after an open `<!--`, keep a `script` element from ending at its end tag
+// Whether content would end the `script` or `style` element holding it (or, for `style`,
+// a fallback element like `noscript` around it), or, by way of `<script` after an open
+// `<!--`, keep a `script` element from ending at its end tag
 // https://html.spec.whatwg.org/multipage/scripting.html#restrictions-for-contents-of-script-elements
 function breaksRawText(content, tag) {
   if (tag !== 'script') {
@@ -502,13 +511,14 @@ function breaksRawText(content, tag) {
   return false;
 }
 
-function processScript(text, options, tag, currentAttrs) {
+// `insideFallback`: Whether an element around it, like `noscript`, ends at its end tag here, too
+function processScript(text, options, tag, currentAttrs, insideFallback) {
   for (var i = 0, len = currentAttrs.length; i < len; i++) {
     if (currentAttrs[i].name.toLowerCase() === 'type' &&
         options.processScripts.indexOf(currentAttrs[i].value) > -1) {
       // Minifying may decode what the template escapes for the element around it
       var minified = minify(text, options);
-      return breaksRawText(minified, tag) ? text : minified;
+      return breaksRawText(minified, tag) || insideFallback && minified.search(RE_FALLBACK_END) !== -1 ? text : minified;
     }
   }
   return text;
@@ -661,6 +671,13 @@ function canTrimWhitespace(tag) {
   return !/^(?:pre|textarea)$/.test(tag);
 }
 
+// Decoding references or CSS and JavaScript escapes may have written the end tag of a `noscript`
+// element around this one. One in the source is escaped, too, as what is decoded after it, here
+// or in later attributes, would be markup.
+function escapeFallbackEnd(attrValue) {
+  return typeof attrValue === 'string' && attrValue.indexOf('</') !== -1 ? attrValue.replace(RE_FALLBACK_END, '&lt;') : attrValue;
+}
+
 function normalizeAttr(attr, attrs, tag, options, markers, toSource) {
   var attrName = options.name(attr.name),
       attrValue = attr.value;
@@ -675,7 +692,7 @@ function normalizeAttr(attr, attrs, tag, options, markers, toSource) {
         return {
           attr: attr,
           name: attrName,
-          value: attrValue
+          value: escapeFallbackEnd(attrValue)
         };
       }
       options = Object.create(options);
@@ -708,6 +725,8 @@ function normalizeAttr(attr, attrs, tag, options, markers, toSource) {
   if (options.decodeEntities && attrValue) {
     attrValue = escapeReferences(attrValue);
   }
+
+  attrValue = escapeFallbackEnd(attrValue);
 
   return {
     attr: attr,
@@ -795,6 +814,8 @@ function processOptions(values) {
     minifyJS: identity,
     minifyURLs: identity
   };
+  // The built-in URL minifier, if enabled
+  var relateURLs;
   Object.keys(values).forEach(function(key) {
     var value = values[key];
     if (key === 'caseSensitive') {
@@ -815,7 +836,12 @@ function processOptions(values) {
         value = {};
       }
       options.minifyCSS = function(text, type) {
-        text = text.replace(/(url\s*\(\s*)("|'|)(.*?)\2(\s*\))/ig, function(match, prefix, quote, url, suffix) {
+        // A backslash escapes the character after it, which then doesn't end the URL
+        text = text.replace(/(url\s*\(\s*)("|'|)((?:\\.|[^\\\n\r\u2028\u2029])*?)\2(\s*\))/ig, function(match, prefix, quote, url, suffix) {
+          // The built-in URL minifier would read CSS escapes as slashes
+          if (options.minifyURLs === relateURLs && url.indexOf('\\') !== -1) {
+            return match;
+          }
           return prefix + quote + options.minifyURLs(url) + quote + suffix;
         });
         var cleanCssOutput = new CleanCSS(value).minify(wrapCSS(text, type));
@@ -856,7 +882,7 @@ function processOptions(values) {
       else if (typeof value !== 'object') {
         value = {};
       }
-      options.minifyURLs = function(text) {
+      options.minifyURLs = relateURLs = function(text) {
         try {
           return RelateUrl.relate(text, value);
         }
@@ -986,7 +1012,17 @@ function minify(value, options, partialMarkup) {
       ignoredCustomMarkupChunks = [],
       uidIgnore,
       uidAttr,
-      uidPattern;
+      uidPattern,
+      // How many elements are open whose end tag, in a script, ends them (see `RE_FALLBACK_END`),
+      // in all and by name
+      fallbackDepth = 0,
+      fallbackCounts = Object.create(null),
+      // Under `continueOnParseError`, the first text entry that may hold a `<` kept as text
+      // without a `>` after it, for `escapeOpenLt`
+      openLtIndex = -1,
+      openLtChecked = false,
+      // Whether a node was removed since the last output
+      removed = false;
 
   // temporarily replace ignored chunks with comments,
   // so that we don't have to worry what's there.
@@ -1075,12 +1111,20 @@ function minify(value, options, partialMarkup) {
     return options.canTrimWhitespace(tag, attrs, canTrimWhitespace);
   }
 
+  function truncateBuffer(length) {
+    buffer.length = Math.max(0, length);
+    if (buffer.length <= openLtIndex) {
+      openLtIndex = -1;
+    }
+    removed = true;
+  }
+
   function removeStartTag() {
     var index = buffer.length - 1;
     while (index > 0 && !/^<[^/!]/.test(buffer[index])) {
       index--;
     }
-    buffer.length = Math.max(0, index);
+    truncateBuffer(index);
   }
 
   function removeEndTag() {
@@ -1088,7 +1132,82 @@ function minify(value, options, partialMarkup) {
     while (index > 0 && !/^<\//.test(buffer[index])) {
       index--;
     }
-    buffer.length = Math.max(0, index);
+    truncateBuffer(index);
+  }
+
+  // Where a node was removed after a `<` kept as text, `next` moves up to it and would make it a
+  // tag (`<<!---->img>`), or become part of one, so such a `<` is written as a reference
+  // (browsers read what was removed as the end of the tag, and `next` as text)
+  function escapeOpenLt(next) {
+    if (openLtIndex === -1) {
+      return;
+    }
+    // A tag or comment may be removed yet, so for text after it, the `<` still counts; for
+    // another one right after it, there is nothing new to check
+    var isMarkup = next.length > 1 && next.charAt(0) === '<';
+    if (isMarkup && openLtChecked) {
+      return;
+    }
+    var index = buffer.length - 1;
+    var text = '';
+    for (; index >= openLtIndex; index--) {
+      var end = buffer[index].lastIndexOf('>') + 1;
+      text = buffer[index].slice(end) + text;
+      if (end) {
+        break;
+      }
+    }
+    if (RE_TAG_OPEN.test(text + next.charAt(0))) {
+      for (var i = Math.max(index, openLtIndex); i < buffer.length; i++) {
+        var entry = buffer[i];
+        var entryEnd = entry.lastIndexOf('>') + 1;
+        if (entry.indexOf('<', entryEnd) !== -1) {
+          buffer[i] = entry.slice(0, entryEnd) + entry.slice(entryEnd).replace(/</g, '&lt;');
+        }
+      }
+    }
+    else if (isMarkup) {
+      openLtChecked = true;
+      return;
+    }
+    openLtIndex = -1;
+  }
+
+  function bufferPush(entry, isText) {
+    if (entry && options.continueOnParseError) {
+      if (removed) {
+        escapeOpenLt(entry);
+      }
+      if (isText) {
+        openLtChecked = false;
+        if (openLtIndex === -1 && entry.lastIndexOf('<') > entry.lastIndexOf('>')) {
+          openLtIndex = buffer.length;
+        }
+      }
+      removed = false;
+    }
+    buffer.push(entry);
+  }
+
+  function openFallback(tag) {
+    if (fallbackTags(tag)) {
+      fallbackDepth++;
+      fallbackCounts[tag] = (fallbackCounts[tag] || 0) + 1;
+    }
+  }
+
+  function closeFallback(tag) {
+    // An end tag that partial markup keeps may close none of them
+    if (fallbackDepth && fallbackCounts[tag]) {
+      fallbackDepth--;
+      fallbackCounts[tag]--;
+    }
+  }
+
+  // Whether what minifying wrote for content holds an end tag that would end a `noscript` element
+  // or the like around it (as minifying decodes escapes)
+  function writesFallbackEnd(minified) {
+    return fallbackDepth > 0 && typeof minified === 'string' && minified.search(RE_FALLBACK_END) !== -1;
   }
 
   // what custom fragment and `htmlmin:ignore` placeholders hold
@@ -1197,10 +1316,14 @@ function minify(value, options, partialMarkup) {
         }
       }
 
+      if (!unary) {
+        openFallback(tag.toLowerCase());
+      }
+
       var openTag = '<' + tag;
       var hasUnarySlash = unarySlash && options.keepClosingSlash;
 
-      buffer.push(openTag);
+      bufferPush(openTag, false);
 
       if (options.sortAttributes) {
         options.sortAttributes(tag, attrs);
@@ -1251,6 +1374,7 @@ function minify(value, options, partialMarkup) {
           stackNoCollapseWhitespace.pop();
         }
       }
+      closeFallback(tag.toLowerCase());
 
       var isElementEmpty = false;
       if (tag === currentTag) {
@@ -1283,9 +1407,10 @@ function minify(value, options, partialMarkup) {
       else {
         if (autoGenerated && !options.includeAutoGeneratedTags) {
           optionalEndTag = '';
+          removed = true;
         }
         else {
-          buffer.push('</' + tag + '>');
+          bufferPush('</' + tag + '>', false);
         }
         charsPrevTag = '/' + tag;
         if (!inlineTags(tag)) {
@@ -1348,13 +1473,20 @@ function minify(value, options, partialMarkup) {
         }
       }
       if (options.processScripts && specialContentTags(currentTag)) {
-        text = processScript(text, options, currentTag, currentAttrs);
+        text = processScript(text, options, currentTag, currentAttrs, fallbackDepth > 0);
       }
+      // Scripts and style sheets have no escape that is safe anywhere, so they stay as written
       if (isExecutableScript(currentTag, currentAttrs)) {
-        text = options.minifyJS(text);
+        var minifiedJS = options.minifyJS(text);
+        if (!writesFallbackEnd(minifiedJS)) {
+          text = minifiedJS;
+        }
       }
       if (isStyleSheet(currentTag, currentAttrs)) {
-        text = options.minifyCSS(text);
+        var minifiedCSS = options.minifyCSS(text);
+        if (!writesFallbackEnd(minifiedCSS)) {
+          text = minifiedCSS;
+        }
       }
       if (options.removeOptionalTags && text) {
         // <html> may be omitted if first thing inside is not comment
@@ -1388,13 +1520,15 @@ function minify(value, options, partialMarkup) {
       if (text) {
         hasChars = true;
       }
-      buffer.push(text);
+      bufferPush(text, true);
     },
     comment: function(text, nonStandard) {
       var prefix = nonStandard ? '<!' : '<!--';
       var suffix = nonStandard ? '>' : '-->';
       if (isConditionalComment(text)) {
-        text = prefix + cleanConditionalComment(text, options) + suffix;
+        var cleaned = cleanConditionalComment(text, options);
+        // Like scripts, kept as written where minifying would end a `noscript` element around it
+        text = prefix + (writesFallbackEnd(cleaned) ? text : cleaned) + suffix;
       }
       else if (options.removeComments) {
         if (isIgnoredComment(text, options)) {
@@ -1402,6 +1536,7 @@ function minify(value, options, partialMarkup) {
         }
         else {
           text = '';
+          removed = true;
         }
       }
       else {
@@ -1412,12 +1547,25 @@ function minify(value, options, partialMarkup) {
         optionalStartTag = '';
         optionalEndTag = '';
       }
-      buffer.push(text);
+      bufferPush(text, false);
     },
     doctype: function(doctype) {
-      buffer.push(options.useShortDoctype ? '<!doctype' +
+      bufferPush(options.useShortDoctype ? '<!doctype' +
         (options.removeTagWhitespace ? '' : ' ') + 'html>' :
-        collapseWhitespaceAll(doctype));
+        collapseWhitespaceAll(doctype), false);
+    },
+    // Kept as written, as what browsers read there differs from what the parser does
+    rest: function(text) {
+      // like comments, it suppresses tag omissions
+      optionalStartTag = '';
+      optionalEndTag = '';
+      bufferPush(text, false);
+    },
+    strayEnd: function() {
+      removed = true;
+    },
+    warn: function(message) {
+      options.log('Warning: ' + message);
     }
   });
 

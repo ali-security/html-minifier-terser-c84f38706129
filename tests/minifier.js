@@ -2978,6 +2978,201 @@ QUnit.test('noscript', function(assert) {
     '<noscript><a href="#">External Link</a></noscript>');
 });
 
+QUnit.test('decoded end tags do not end noscript, noframes, and noembed elements', function(assert) {
+  var input;
+  var code = 'img src=x onerror=alert(1)';
+  // The only end tag of the element is its own, at the end
+  function endsAtEnd(output, tag) {
+    var end = '</' + tag + '>';
+    return output.slice(-end.length) === end && output.toLowerCase().indexOf('</' + tag) === output.length - end.length;
+  }
+
+  ['noscript', 'noframes', 'noembed'].forEach(function(tag) {
+    var payload = '&lt;/' + tag + '&gt;&lt;' + code + '&gt;';
+    var css = '\\3c/' + tag + '\\3e\\3c' + code + '\\3e';
+    var js = '\\x3c/' + tag + '>\\x3c' + code + '>';
+
+    [
+      ['<img alt="' + payload + '">', '<img alt="&lt;/' + tag + '><' + code + '>">', { decodeEntities: true }],
+      // Text keeps every `<` escaped
+      ['<textarea>' + payload + '</textarea>', '<textarea>&lt;/' + tag + '>&lt;' + code + '></textarea>', { decodeEntities: true }],
+      ['<title>' + payload + '</title>', '<title>&lt;/' + tag + '>&lt;' + code + '></title>', { decodeEntities: true }],
+      // `srcdoc` is left as written
+      ['<iframe srcdoc="<p title=\'' + payload + '\'> x</p>"></iframe>', '<iframe srcdoc="<p title=\'' + payload + '\'> x</p>"></iframe>', { collapseWhitespace: true }],
+      ['<a onclick=\'a("' + js + '")\'>x</a>', '<a onclick=\'a("&lt;/' + tag + '><' + code + '>")\'>x</a>', { minifyJS: true }],
+      // Scripts have no escape that is safe anywhere, so they stay as written
+      ['<script>a( "' + js + '" )</script>', '<script>a( "' + js + '" )</script>', { minifyJS: true }],
+      // So do conditional comments that hold them
+      ['<!--[if IE]><script>a( "' + js + '" )</script><![endif]-->', '<!--[if IE]><script>a( "' + js + '" )</script><![endif]-->', { minifyJS: true, processConditionalComments: true }]
+    ].forEach(function(test) {
+      assert.equal(minify('<' + tag + '>' + test[0] + '</' + tag + '>', test[2]), '<' + tag + '>' + test[1] + '</' + tag + '>');
+    });
+
+    // `minifyCSS` reads style attributes decoded, while clean-css keeps CSS escapes as written
+    [
+      ['<p style="content:\'' + payload + '\'">x</p>', { minifyCSS: true }],
+      ['<p style=\'content:"' + css + '"\'>x</p>', { minifyCSS: true }],
+      ['<style>a{content:"' + css + '"}</style>', { minifyCSS: true }],
+      ['<svg><style>a{content:"' + css + '"}</style></svg>', { minifyCSS: true }]
+    ].forEach(function(test) {
+      var output = minify('<' + tag + '>' + test[0] + '</' + tag + '>', test[1]);
+      assert.ok(endsAtEnd(output, tag), output);
+    });
+  });
+
+  // An end tag that is dropped closes no other element
+  assert.equal(
+    minify('<noframes></noscript><script>a( "\\x3c/noframes>" )</script>', { minifyJS: true }),
+    '<noframes><script>a( "\\x3c/noframes>" )</script></noframes>'
+  );
+
+  // Templates are minified apart from the element around them
+  var template = '<style type="text/x-t"><script>a( "\\x3c/noscript>" )</script></style>';
+  assert.equal(minify('<noscript>' + template + '</noscript>', { minifyJS: true, processScripts: ['text/x-t'] }), '<noscript>' + template + '</noscript>');
+  assert.equal(
+    minify('<script type="text/x-t"><p onclick=\'a( "\\x3c/noscript>" )\'>x</p></script>', { minifyJS: true, processScripts: ['text/x-t'] }),
+    '<script type="text/x-t"><p onclick=\'a("&lt;/noscript>")\'>x</p></script>'
+  );
+
+  // Elsewhere, scripts are minified all the same
+  assert.equal(minify('<noscript>x</noscript><script>a( "<\\/noscript>" )</script>', { minifyJS: true }), '<noscript>x</noscript><script>a("</noscript>")</script>');
+
+  // Browsers read what follows `<noscript/>` as its content, too
+  input = '<noscript/><script>a( "\\x3c/noscript>\\x3c' + code + '>" )</script></noscript>';
+  assert.equal(minify(input, { minifyJS: true }), input.replace('/>', '>'));
+
+  // An end tag in the source doesn't let decoded markup through, there or in later attributes
+  [
+    ['<a title="</noscript>&lt;/noframes><b>">x</a>', '<a title="&lt;/noscript>&lt;/noframes><b>">x</a>'],
+    ['<a title="</noframes>&lt;b>">x</a>', '<a title="&lt;/noframes><b>">x</a>'],
+    ['<a title="</noframes>" rel="&lt;b>">x</a>', '<a title="&lt;/noframes>" rel="<b>">x</a>']
+  ].forEach(function(test) {
+    assert.equal(minify('<noframes>' + test[0] + '</noframes>', { decodeEntities: true }), '<noframes>' + test[1] + '</noframes>');
+  });
+});
+
+QUnit.test('markup is kept as written from where browsers end a noscript, noframes, or noembed element early', function(assert) {
+  var options = { collapseWhitespace: true, decodeEntities: true, minifyCSS: true, removeComments: true };
+  var payload = '<svg><style>/*</noscript>*/</style><title>&lt;img src=x onerror=alert(1)></title></svg></noscript>  <p>x</p>';
+
+  ['<style>/* </noscript> */</style>', '<script>"</noscript>"</script>', '<!-- </noscript> -->', '<iframe>'].forEach(function(nested) {
+    assert.equal(minify('<p>a  b</p>  <noscript>' + nested + payload, options), '<p>a b</p><noscript>' + nested + payload);
+  });
+  // Here the parser ends the element where browsers do
+  assert.equal(minify('<p>a  b</p>  <noscript><textarea></noscript></textarea>' + payload, options).indexOf('<img'), -1);
+
+  // The same goes for the other two, and is reported
+  ['noframes', 'noembed'].forEach(function(tag) {
+    var messages = [];
+    var input = '<' + tag + '>\n<style>/* </' + tag + '> */</style>  <b>x</b></' + tag + '>';
+    assert.equal(minify(input, {
+      collapseWhitespace: true,
+      decodeEntities: true,
+      minifyCSS: true,
+      removeComments: true,
+      log: function(message) {
+        messages.push(message);
+      }
+    }), input.replace('\n', ''));
+    assert.equal(messages[0], 'Warning: Kept everything from line 2, column 11 as written, as browsers end the `' + tag + '` element there');
+  });
+
+  // End tags of other elements, and those outside, change nothing
+  assert.equal(
+    minify('<style>/* </noscript> */</style><noscript><style>/* </noframes> */ a { color: red }</style>  <!-- x --></noscript>  <b>x</b>', options),
+    '<style></style><noscript><style>a{color:red}</style></noscript><b>x</b>'
+  );
+
+  // Nor does the element end before browsers end it
+  var unclosed = '<div><noscript></div><img src=x onerror=alert(1)></noscript>';
+  assert.equal(minify(unclosed), unclosed);
+});
+
+QUnit.test('markup that cannot be parsed is kept as written with what follows', function(assert) {
+  var options = { collapseWhitespace: true, continueOnParseError: true, decodeEntities: true, includeAutoGeneratedTags: true, removeComments: true };
+  var code = '<img src=x onerror=alert(1)>';
+
+  [
+    '<a title="' + code,
+    '<a title = \'&#39;  <!-- a --> <b>c</b>',
+    // Only a quote right after a `=` opens a value
+    '<a "' + code + 'b</a>  <!-- c --> d',
+    '<a title="' + code + '"=>b</a>  <!-- c -->',
+    '<!-- a ' + code + '  <b>c</b>',
+    '<!-' + code + 'a',
+    '<?a ' + code + 'b',
+    '</ ' + code + 'b'
+  ].forEach(function(input) {
+    var messages = [];
+    assert.equal(minify('<p>a  b</p>  ' + input, {
+      collapseWhitespace: options.collapseWhitespace,
+      continueOnParseError: options.continueOnParseError,
+      decodeEntities: options.decodeEntities,
+      removeComments: options.removeComments,
+      log: function(message) {
+        messages.push(message);
+      }
+    }), '<p>a b</p>' + input);
+    assert.ok(/^Warning: Kept everything from line 1, column 14 as written/.test(messages[0]), messages[0]);
+  });
+  assert.equal(minify('<p>a<img src=x onerror=alert(1) ', options), '<p>a<img src=x onerror=alert(1)');
+});
+
+QUnit.test('text kept as `<` does not become a tag where nodes after it are removed', function(assert) {
+  var options = { continueOnParseError: true, removeComments: true, removeEmptyElements: true, removeOptionalTags: true };
+  var rest = 'img src=x onerror=alert(1)>';
+
+  ['<!-- -->', '<b></b>', '<b></b><!-- --><i></i>', '</foo>'].forEach(function(node) {
+    assert.equal(minify('<p>a<' + node + rest, options), '<p>a&lt;' + rest, node);
+  });
+  assert.equal(minify('<body>a<</body>' + rest, options), 'a&lt;' + rest);
+  // What browsers read as markup stays as written
+  assert.equal(minify('<p>a<</>' + rest, options), '<p>a<</>' + rest);
+  assert.equal(minify('<im<!-- -->g src=x onerror=alert(1)>', options), '<im<!-- -->g src=x onerror=alert(1)>');
+
+  // Where the `<` starts no tag, or did so before, it stays as is
+  assert.equal(minify('a < b<!-- -->c', options), 'a < bc');
+  assert.equal(minify('a <<!-- -->1', options), 'a <1');
+  assert.equal(minify('a <<!-- --><b>c</b>', options), 'a <<b>c</b>');
+});
+
+QUnit.test('the comment end that hid a script from old browsers is dropped', function(assert) {
+  var options = { minifyJS: true };
+
+  assert.equal(minify('<script><!--\na()\n  --> \n</script>', options), '<script>a()</script>');
+  assert.equal(minify('<script><!--\na()\n//-->\n</script>', options), '<script>a()</script>');
+  // On the line of the code, it's an operator
+  assert.equal(minify('<script><!--\nfor(;b-->0;)a()</script>', options), '<script>for(;b-- >0;)a()</script>');
+});
+
+QUnit.test('escapes in CSS URLs are kept with minifyURLs', function(assert) {
+  function toStyle(url) {
+    return '<style>a{background:url(' + url + ')}</style>';
+  }
+  var options = { minifyCSS: true, minifyURLs: 'https://example.com/' };
+
+  assert.equal(minify(toStyle('https://example.com/a.png'), options), toStyle('a.png'));
+  [
+    // clean-css quotes a URL with parentheses
+    ['https://example.com/a\\(b\\).png', '\'https://example.com/a\\(b\\).png\''],
+    ['"https://example.com/a\\(b\\).png"', '"https://example.com/a\\(b\\).png"']
+  ].forEach(function(test) {
+    var url = test[0];
+    assert.equal(minify(toStyle(url), options), toStyle(test[1]));
+
+    // A function gets the URL as written, and whole
+    var urls = [];
+    minify(toStyle(url), {
+      minifyCSS: true,
+      minifyURLs: function(text) {
+        urls.push(text);
+        return text;
+      }
+    });
+    assert.deepEqual(urls, ['https://example.com/a\\(b\\).png']);
+  });
+});
+
 QUnit.test('max line length', function(assert) {
   var input;
   var options = { maxLineLength: 25 };
