@@ -2522,6 +2522,63 @@ QUnit.test('url attribute minification', function(assert) {
   assert.equal(minify(input, { minifyURLs: { site: 'http://site.com/' } }), output);
 });
 
+QUnit.test('URL minification keeps the scheme and host', function(assert) {
+  var site = 'https://example.com/';
+
+  // Shortened, these would run a script or lead to another host
+  [
+    'https://example.com/javascript:alert(1)',
+    'https://example.com/JavaScript:alert(1)',
+    'https://example.com/javascript&colon;alert(1)',
+    'https://example.com/&#106;avascript:alert(1)',
+    'https://example.com/java&Tab;script:alert(1)',
+    'https://example.com/./javascript:alert(1)',
+    'https://example.com/a/../javascript:alert(1)',
+    'https://example.com/data:text/html,foo',
+    '//example.com/javascript:alert(1)',
+    '/javascript:alert(1)',
+    './javascript:alert(1)',
+    'https://example.com/&bsol;/evil.example/',
+    'https://example.com/&sol;&sol;evil.example/',
+    'https://example.com/&#47;&#x2f;evil.example/',
+    'https://example.com/foo:bar',
+    'tel:123'
+  ].forEach(function(url) {
+    var input = '<a href="' + url + '">foo</a>';
+    assert.equal(minify(input, { minifyURLs: site }), input);
+    assert.equal(minify(input, { minifyURLs: { site: site } }), input);
+  });
+
+  var nested = '<a href="https://example.com/a/b/javascript:alert(1)">foo</a>';
+  assert.equal(minify(nested, { minifyURLs: 'https://example.com/a/b/' }), nested);
+
+  var decoded = '<a href="https://example.com/javascript&colon;alert(1)">foo</a>';
+  assert.equal(minify(decoded, { decodeEntities: true, minifyURLs: site }), '<a href="https://example.com/javascript:alert(1)">foo</a>');
+
+  var style = '<p style="background:url(https://example.com/foo:bar.png)"></p>';
+  assert.equal(minify(style, { minifyCSS: true, minifyURLs: site }), style);
+
+  var srcset = '<img srcset="https://example.com/,&sol;&sol;evil.example/foo.png 2x">';
+  assert.equal(minify(srcset, { minifyURLs: site }), srcset);
+});
+
+QUnit.test('URL minification still shortens safe URLs', function(assert) {
+  [
+    ['https://example.com/foo?bar=a:b', 'foo?bar=a%3Ab'],
+    ['https://example.com/foo?a=1&copy=2', 'foo?a=1&copy=2'],
+    ['https://example.com/foo&amp;bar', 'foo&amp;bar'],
+    ['https://example.com/foo/a:b', 'foo/a:b'],
+    ['https://other.example/foo', '//other.example/foo'],
+    ['https://example.com/index.html', '']
+  ].forEach(function(test) {
+    var input = '<a href="' + test[0] + '">foo</a>';
+    assert.equal(minify(input, { minifyURLs: 'https://example.com/' }), '<a href="' + test[1] + '">foo</a>');
+  });
+
+  var input = '<a href="https://www.example.com/foo">foo</a>';
+  assert.equal(minify(input, { minifyURLs: { site: 'https://example.com/', ignore_www: true } }), '<a href="foo">foo</a>');
+});
+
 QUnit.test('srcset attribute minification', function(assert) {
   var input, output;
   input = '<source srcset="http://site.com/foo.gif ,http://site.com/bar.jpg 1x, baz moo 42w,' +

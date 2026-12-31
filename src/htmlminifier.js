@@ -418,6 +418,116 @@ function holdsOpenReference(value, markers, toSource) {
   });
 }
 
+// The special URL schemes (in whose URLs backslashes are slashes), with their default ports
+var SPECIAL_URL_SCHEME_PORTS = {
+  ftp: '21',
+  file: '',
+  http: '80',
+  https: '443',
+  ws: '80',
+  wss: '443'
+};
+
+var RE_URL_SCHEME = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
+
+function isSpecialURLScheme(scheme) {
+  return Object.prototype.hasOwnProperty.call(SPECIAL_URL_SCHEME_PORTS, scheme);
+}
+
+function isURLSlash(char, special) {
+  return char === '/' || special && char === '\\';
+}
+
+function isC0ControlOrSpace(code) {
+  return code <= 32;
+}
+
+// The host of the authority at the start of `rest`, in a URL with `scheme`, as browsers read it
+// (with its port, unless that's the default one)
+function readURLHost(rest, scheme) {
+  var special = isSpecialURLScheme(scheme);
+  var host = rest.match(special ? /^[^/\\?#]*/ : /^[^/?#]*/)[0];
+  if (scheme === 'file') {
+    host = host.toLowerCase();
+    return host === 'localhost' ? '' : host;
+  }
+  host = host.slice(host.lastIndexOf('@') + 1);
+  var port = '';
+  var colon = host.lastIndexOf(':');
+  if (colon > host.lastIndexOf(']')) {
+    port = host.slice(colon + 1);
+    host = host.slice(0, colon);
+    if (!/^[0-9]*$/.test(port)) {
+      throw new Error('Invalid URL port: ' + port);
+    }
+    port = port && String(+port);
+    if (special && port === SPECIAL_URL_SCHEME_PORTS[scheme]) {
+      port = '';
+    }
+  }
+  if (special) {
+    if (!host) {
+      throw new Error('Invalid URL host: ' + rest);
+    }
+    host = host.toLowerCase();
+  }
+  return port ? host + ':' + port : host;
+}
+
+// The scheme and host of `url` as browsers resolve it (as `new URL(url, base)` would) against
+// `base` (as this returns it for an absolute URL), throwing where it doesn't resolve
+function parseURLOrigin(url, base) {
+  // Browsers drop the C0 controls and spaces around a URL, and the tabs and newlines in it
+  url = url.replace(/[\t\n\r]/g, '');
+  var start = 0;
+  while (start < url.length && isC0ControlOrSpace(url.charCodeAt(start))) {
+    start++;
+  }
+  url = url.slice(start, trailingRunStart(url, isC0ControlOrSpace));
+  var match = RE_URL_SCHEME.exec(url);
+  // Nothing resolves against a base with an opaque path (e.g. `javascript:...`), but a fragment
+  if (!match && (!base || base.opaque && url.charAt(0) !== '#')) {
+    throw new Error('Invalid URL: ' + url);
+  }
+  var scheme = match ? match[1].toLowerCase() : base.scheme;
+  var rest = match ? url.slice(match[0].length) : url;
+  var special = isSpecialURLScheme(scheme);
+  var slashes = 0;
+  while (slashes < rest.length && isURLSlash(rest.charAt(slashes), special)) {
+    slashes++;
+  }
+  var host;
+  if (scheme === 'file') {
+    if (slashes > 1) {
+      host = readURLHost(rest.slice(2), scheme);
+    }
+    else {
+      host = base && base.scheme === 'file' ? base.host : '';
+    }
+  }
+  else if (special && match && (!base || base.scheme !== scheme)) {
+    // A special scheme other than that of the base is followed by the host, after any slashes
+    host = readURLHost(rest.slice(slashes), scheme);
+  }
+  else if (slashes > 1) {
+    host = readURLHost(rest.slice(special ? slashes : 2), scheme);
+  }
+  else {
+    host = match && !special ? '' : base.host;
+  }
+  return {
+    scheme: scheme,
+    host: host,
+    opaque: !special && rest.charAt(0) !== '/'
+  };
+}
+
+// The scheme and host a browser ends up with for a URL in the markup
+function resolveOrigin(url, site, ignoreWww) {
+  var origin = parseURLOrigin(decode(url, { isAttributeValue: true }), site ? parseURLOrigin(String(site)) : null);
+  return origin.scheme + '://' + (ignoreWww ? origin.host.replace(/^www\./, '') : origin.host);
+}
+
 function cleanAttributeValue(tag, attrName, attrValue, options, attrs, markers) {
   if (isEventAttribute(attrName, options)) {
     attrValue = trimWhitespace(attrValue).replace(/^javascript:\s*/i, '');
@@ -492,7 +602,12 @@ function cleanAttributeValue(tag, attrName, attrValue, options, attrs, markers) 
           descriptor = ' ' + num + suffix;
         }
       }
-      return options.minifyURLs(url) + descriptor;
+      var minified = options.minifyURLs(url);
+      // Browsers skip commas at the start of a candidate, so the rest would become the URL
+      if (minified !== url && decode(String(minified), { isAttributeValue: true }).charAt(0) === ',') {
+        minified = url;
+      }
+      return minified + descriptor;
     }).join(', ');
   }
   else if (isMetaViewport(tag, attrs) && attrName === 'content') {
@@ -1137,7 +1252,10 @@ function processOptions(values) {
       }
       options.minifyURLs = relateURLs = function(text) {
         try {
-          return RelateUrl.relate(text, value);
+          var url = RelateUrl.relate(text, value);
+          // A shortened URL can mean something else on its own, such as `javascript:...` or `//host`
+          var isSafe = resolveOrigin(url, value.site, value.ignore_www) === resolveOrigin(text, value.site, value.ignore_www);
+          return isSafe ? url : text;
         }
         catch (err) {
           options.log(err);
