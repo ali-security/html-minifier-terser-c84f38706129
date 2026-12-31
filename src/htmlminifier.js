@@ -264,10 +264,66 @@ function isSrcset(attrName, tag) {
   return attrName === 'srcset' && srcsetTags(tag);
 }
 
-function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+// Named character references that HTML resolves without a semicolon
+var LEGACY_REFERENCE_NAMES = 'Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt';
+// Ampersands text would read as starting a character reference, for `&amp` to precede
+var RE_LEGACY_ENTITIES = new RegExp('&((?:' + LEGACY_REFERENCE_NAMES + ')(?!;)|[0-9a-zA-Z]+;|#[0-9]|#[xX][0-9a-fA-F])', 'g');
+// Ampersands an attribute value would read as starting a character reference (which a legacy name
+// followed by `=` or an alphanumeric does not)
+var RE_AMP_REFERENCE_ATTR = new RegExp('&(?=(?:' + LEGACY_REFERENCE_NAMES + ')(?![=0-9a-zA-Z])|[0-9a-zA-Z]+;|#[0-9]|#[xX][0-9a-fA-F])', 'g');
+
+// Escape the ampersands that browsers would read as starting a character reference
+function escapeReferences(value) {
+  return value && value.indexOf('&') !== -1 ? value.replace(RE_AMP_REFERENCE_ATTR, '&amp;') : value;
+}
+
+var RE_REFERENCE = /&#?[0-9a-z]+;?/gi;
+var RE_DELIMITER_CHARS = /[#$%@[\]{}]/g;
+
+// Escape the characters template delimiters consist of (e.g. `{{`) that a value refers to,
+// as decoded they could be template code
+function escapeDelimiters(value, source) {
+  var referenced = (source.match(RE_REFERENCE) || []).map(function(reference) {
+    return decode(reference, { isAttributeValue: true });
+  }).join('');
+  return value.replace(RE_DELIMITER_CHARS, function(char) {
+    return referenced.indexOf(char) === -1 ? char : '&#' + char.charCodeAt(0) + ';';
+  });
+}
+
+// Whether an escaped ampersand runs into a placeholder, for which a template may render the
+// rest of a character reference (e.g. `&amp;<?= $a ?>`), so that it has to stay escaped
+function holdsOpenReference(value, markers, toSource) {
+  if (value.indexOf('&') === -1) {
+    return false;
+  }
+  return markers.some(function(marker) {
+    if (value.indexOf(marker) === -1) {
+      return false;
+    }
+    var pattern = new RegExp('&(?:amp|#0*38|#x0*26);?#?[0-9a-z]*((?:\\t|<!--)' + marker + '[0-9]+(?:' + marker + '|-->))', 'gi');
+    for (var match = pattern.exec(value); match; match = pattern.exec(value)) {
+      // Placeholders include the whitespace around what they stand for
+      if (!/^\s/.test(toSource(match[1]))) {
+        return true;
+      }
+    }
+    return false;
+  });
+}
+
+function cleanAttributeValue(tag, attrName, attrValue, options, attrs, markers) {
   if (isEventAttribute(attrName, options)) {
     attrValue = trimWhitespace(attrValue).replace(/^javascript:\s*/i, '');
-    return options.minifyJS(attrValue, true);
+    if (options.minifyJS === identity) {
+      return attrValue;
+    }
+    // Browsers decode attribute values before running event-handler JS,
+    // so decode first for the minifier to get valid JavaScript
+    var code = !options.decodeEntities && attrValue.indexOf('&') !== -1 ? decode(attrValue, { isAttributeValue: true }) : attrValue;
+    var result = options.minifyJS(code, true);
+    // With `decodeEntities`, `normalizeAttr` escapes the value
+    return options.decodeEntities ? result : escapeReferences(result);
   }
   else if (attrName === 'class') {
     attrValue = trimWhitespace(attrValue);
@@ -292,7 +348,27 @@ function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
       if (/;$/.test(attrValue) && !/&#?[0-9a-zA-Z]+;$/.test(attrValue)) {
         attrValue = attrValue.replace(/\s*;$/, ';');
       }
-      attrValue = options.minifyCSS(attrValue, 'inline');
+      if (options.minifyCSS === identity) {
+        return attrValue;
+      }
+      // As with event handlers, minify what browsers read
+      var css = !options.decodeEntities && attrValue.indexOf('&') !== -1 ? decode(attrValue, { isAttributeValue: true }) : attrValue;
+      var minified = options.minifyCSS(css, 'inline');
+      // Left alone (e.g. on a minification error), the value stays as written
+      if (minified === css) {
+        return attrValue;
+      }
+      // With `decodeEntities`, `normalizeAttr` escapes the value
+      if (options.decodeEntities) {
+        return minified;
+      }
+      // Decoded template delimiters would be template code (unlike placeholders)
+      minified = escapeReferences(minified).replace(/<(?=[?%!])/g, function(char, offset, text) {
+        return (markers || []).some(function(marker) {
+          return text.slice(offset, offset + 4 + marker.length) === '<!--' + marker;
+        }) ? char : '&lt;';
+      });
+      return escapeDelimiters(minified, attrValue);
     }
     return attrValue;
   }
@@ -552,9 +628,27 @@ function canTrimWhitespace(tag) {
   return !/^(?:pre|textarea)$/.test(tag);
 }
 
-function normalizeAttr(attr, attrs, tag, options) {
+function normalizeAttr(attr, attrs, tag, options, markers, toSource) {
   var attrName = options.name(attr.name),
       attrValue = attr.value;
+
+  // What a template may complete into a character reference stays escaped
+  if (attrValue && markers && markers.length) {
+    var minifiesDecoded = isEventAttribute(attrName, options) ?
+      options.minifyJS !== identity :
+      attrName === 'style' && options.minifyCSS !== identity;
+    if ((minifiesDecoded || options.decodeEntities) && holdsOpenReference(attrValue, markers, toSource)) {
+      if (minifiesDecoded) {
+        return {
+          attr: attr,
+          name: attrName,
+          value: attrValue
+        };
+      }
+      options = Object.create(options);
+      options.decodeEntities = false;
+    }
+  }
 
   if (options.decodeEntities && attrValue) {
     attrValue = decode(attrValue, { isAttributeValue: true });
@@ -570,7 +664,7 @@ function normalizeAttr(attr, attrs, tag, options) {
   }
 
   if (attrValue) {
-    attrValue = cleanAttributeValue(tag, attrName, attrValue, options, attrs);
+    attrValue = cleanAttributeValue(tag, attrName, attrValue, options, attrs, markers);
   }
 
   if (options.removeEmptyAttributes &&
@@ -579,7 +673,7 @@ function normalizeAttr(attr, attrs, tag, options) {
   }
 
   if (options.decodeEntities && attrValue) {
-    attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
+    attrValue = escapeReferences(attrValue);
   }
 
   return {
@@ -892,7 +986,8 @@ function minify(value, options, partialMarkup) {
       if (!uidAttr) {
         uidAttr = uniqueId(value);
         uidPattern = new RegExp('(\\s*)' + uidAttr + '([0-9]+)' + uidAttr + '(\\s*)', 'g');
-        if (options.minifyCSS) {
+        // Unless enabled, `minifyCSS` stays `identity` for `style` attributes to be left as written
+        if (options.minifyCSS && options.minifyCSS !== identity) {
           options.minifyCSS = (function(fn) {
             return function(text, type) {
               text = text.replace(uidPattern, function(match, prefix, index) {
@@ -916,7 +1011,8 @@ function minify(value, options, partialMarkup) {
             };
           })(options.minifyCSS);
         }
-        if (options.minifyJS) {
+        // Unless enabled, `minifyJS` stays `identity` for event handlers to be left as written
+        if (options.minifyJS && options.minifyJS !== identity) {
           options.minifyJS = (function(fn) {
             return function(text, type) {
               return fn(text.replace(uidPattern, function(match, prefix, index) {
@@ -960,6 +1056,24 @@ function minify(value, options, partialMarkup) {
       index--;
     }
     buffer.length = Math.max(0, index);
+  }
+
+  // what custom fragment and `htmlmin:ignore` placeholders hold
+  var markers = [uidAttr, uidIgnore].filter(Boolean);
+
+  // put back what placeholders stand for
+  function toSource(str) {
+    if (uidPattern) {
+      str = str.replace(uidPattern, function(match, prefix, index) {
+        return ignoredCustomMarkupChunks[+index][0];
+      });
+    }
+    if (uidIgnore) {
+      str = str.replace(new RegExp('<!--' + uidIgnore + '([0-9]+)-->', 'g'), function(match, index) {
+        return ignoredMarkupChunks[+index];
+      });
+    }
+    return str;
   }
 
   // look for trailing whitespaces, bypass any inline tags
@@ -1061,7 +1175,7 @@ function minify(value, options, partialMarkup) {
 
       var parts = [];
       for (var i = attrs.length, isLast = true; --i >= 0;) {
-        var normalized = normalizeAttr(attrs[i], attrs, tag, options);
+        var normalized = normalizeAttr(attrs[i], attrs, tag, options, markers, toSource);
         if (normalized) {
           parts.unshift(buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr));
           isLast = false;
@@ -1227,10 +1341,10 @@ function minify(value, options, partialMarkup) {
       if (options.decodeEntities && text && !specialContentTags(currentTag)) {
         // Escape any `&` symbols that start either:
         // 1) a legacy named character reference (i.e. one that doesn't end with `;`)
-        // 2) or any other character reference (i.e. one that does end with `;`)
+        // 2) or any other character reference (i.e. one that does end with `;`, or a numeric one, which needs none)
         // Note that `&` can be escaped as `&amp`, without the semi-colon.
         // https://mathiasbynens.be/notes/ambiguous-ampersands
-        text = text.replace(/&((?:Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt)(?!;)|(?:#?[0-9a-zA-Z]+;))/g, '&amp$1').replace(/</g, '&lt;');
+        text = text.replace(RE_LEGACY_ENTITIES, '&amp$1').replace(/</g, '&lt;');
       }
       if (uidPattern && options.collapseWhitespace && stackNoTrimWhitespace.length) {
         text = text.replace(uidPattern, function(match, prefix, index) {

@@ -2293,6 +2293,19 @@ QUnit.test('event minification', function(assert) {
   input = '<div onclick="alert(a + \'<?= b ?>\')"></div>';
   output = '<div onclick=\'alert(a+"<?= b ?>")\'></div>';
   assert.equal(minify(input, { minifyJS: true }), output);
+
+  // Event handler values are decoded before minification, as browsers decode them
+  input = '<p onclick="if (a &amp;&amp; b) c()">x</p>';
+  assert.equal(minify(input, { minifyJS: true }), '<p onclick="a&&b&&c()">x</p>');
+
+  // A reference without a semicolon decodes as browsers decode it
+  input = '<p onclick="if(a &lt b)c()">x</p>';
+  assert.equal(minify(input, { minifyJS: true }), '<p onclick="a<b&&c()">x</p>');
+});
+
+QUnit.test('decoded ampersands in event handler attributes do not form character references', function(assert) {
+  var input = '<p onclick="x(&quot;&amp;copy b&quot;)">x</p>';
+  assert.equal(minify(input, { minifyJS: true }), '<p onclick=\'x("&amp;copy b")\'>x</p>');
 });
 
 QUnit.test('escaping closing script tag', function(assert) {
@@ -3408,7 +3421,8 @@ QUnit.test('decode entity characters', function(assert) {
   assert.equal(minify(input, { decodeEntities: false }), input);
   output = '<div style=\'font: "monospace"\'>foo$</div>';
   assert.equal(minify(input, { decodeEntities: true }), output);
-  output = '<div style="font:&quot">foo&dollar;</div>';
+  // CSS is decoded for clean-css to read, regardless of `decodeEntities`
+  output = '<div style="font:monospace">foo&dollar;</div>';
   assert.equal(minify(input, { minifyCSS: true }), output);
   assert.equal(minify(input, { decodeEntities: false, minifyCSS: true }), output);
   output = '<div style="font:monospace">foo$</div>';
@@ -3427,6 +3441,164 @@ QUnit.test('decode entity characters', function(assert) {
   output = '<? &amp; ?>&<pre><? &amp; ?>&</pre>';
   assert.equal(minify(input, { collapseWhitespace: false, decodeEntities: true }), output);
   assert.equal(minify(input, { collapseWhitespace: true, decodeEntities: true }), output);
+});
+
+QUnit.test('decoded ampersands in attributes do not form character references', function(assert) {
+  var options = { decodeEntities: true };
+
+  // References without a semicolon that browsers resolve in attributes stay escaped
+  assert.equal(minify('<p title="&amp;copy b">x</p>', options), '<p title="&amp;copy b">x</p>');
+  assert.equal(minify('<p title="&amp;amp">x</p>', options), '<p title="&amp;amp">x</p>');
+  assert.equal(minify('<p title="&amp;#169 &amp;#xA9">x</p>', options), '<p title="&amp;#169 &amp;#xA9">x</p>');
+  assert.equal(minify('<p title="&amp;copy;">x</p>', options), '<p title="&amp;copy;">x</p>');
+  assert.equal(minify('<a href="&amp;#106avascript:alert(1)">x</a>', options), '<a href="&amp;#106avascript:alert(1)">x</a>');
+
+  // Ampersands that cannot start a reference in an attribute stay bare
+  assert.equal(minify('<a href="?a=1&amp;b=2&amp;copy=3&amp;copyright">x</a>', options), '<a href="?a=1&b=2&copy=3&copyright">x</a>');
+  assert.equal(minify('<p title="a &amp; b &amp;# &amp;#x">x</p>', options), '<p title="a & b &# &#x">x</p>');
+});
+
+QUnit.test('decoded ampersands in text do not form numeric character references', function(assert) {
+  var options = { decodeEntities: true };
+  assert.equal(minify('<p>&amp;#169 &amp;#xA9 &amp;#169;</p>', options), '<p>&amp#169 &amp#xA9 &amp#169;</p>');
+  assert.equal(minify('<p>&amp;# &amp;#x &amp;#xg</p>', options), '<p>&# &#x &#xg</p>');
+});
+
+QUnit.test('references without a semicolon in attributes decode as browsers decode them', function(assert) {
+  var options = { decodeEntities: true };
+  assert.equal(minify('<p title="&copy b &#169 c">x</p>', options), '<p title="\u00a9 b \u00a9 c">x</p>');
+  assert.equal(minify('<a href="?a&copy=1&copyb">x</a>', options), '<a href="?a&copy=1&copyb">x</a>');
+});
+
+QUnit.test('ampersands that JavaScript and CSS escapes stand for do not form character references in attributes', function(assert) {
+  [
+    ['<a onclick="f(\'\\u0026#34;);g()//\')">x</a>', '<a onclick=\'f("&amp;#34;);g()//")\'>x</a>', { minifyJS: true }],
+    ['<a onclick="f(\'\\x26quot\\x3B);g()//\')">x</a>', '<a onclick=\'f("&amp;quot;);g()//")\'>x</a>', { minifyJS: true }],
+    ['<a onclick="f(\'\\u0026#34;);g()//\')">x</a>', '<a onclick=\'f("&amp;#34;);g()//")\'>x</a>', { minifyJS: true, decodeEntities: true }],
+    // References without a semicolon
+    ['<a onclick="f(\'\\u0026#34);g()//\')">x</a>', '<a onclick=\'f("&amp;#34);g()//")\'>x</a>', { minifyJS: true }],
+    ['<a onclick="f(\'\\u0026#34);g()//\')">x</a>', '<a onclick=\'f("&amp;#34);g()//")\'>x</a>', { minifyJS: true, decodeEntities: true }],
+    ['<a onclick="f(\'\\x26quot);g()//\')">x</a>', '<a onclick=\'f("&amp;quot);g()//")\'>x</a>', { minifyJS: true, decodeEntities: true }],
+    ['<a onclick="f(\'a \\u0026 b\')">x</a>', '<a onclick=\'f("a & b")\'>x</a>', { minifyJS: true }],
+    ['<a onclick="f(\'\\u0026#34;\')">x</a>', '<a onclick="f(\'&amp;#34;\')">x</a>', { minifyJS: function(text) { return text.replace('\\u0026', '&'); } }],
+    ['<a onclick="f(&quot;&amp;amp;&quot;)">x</a>', '<a onclick="f(&quot;&amp;amp;&quot;)">x</a>', {}],
+    // clean-css leaves CSS escapes as written
+    ['<p style="--a:\'\\26 #34;;color:red;\'">x</p>', '<p style="--a:\'\\26 #34;;color:red;\'">x</p>', { minifyCSS: true }],
+    ['<p style="--a:\'\\26 #34;;color:red;\'">x</p>', '<p style="--a:\'\\26 #34;;color:red;\'">x</p>', { minifyCSS: true, decodeEntities: true }],
+    ['<p style="background: url(a?b&amp;c)">x</p>', '<p style="background:url(a?b&c)">x</p>', { minifyCSS: true }],
+    ['<p style="--b: \'&amp;amp;\'; --a: \'\\26 #34;;color:red;\'">x</p>', '<p style="--b:\'&amp;amp;\';--a:\'\\26 #34;;color:red;\'">x</p>', { minifyCSS: true }],
+    ['<p style="--a:&/**/quot;color: red">x</p>', '<p style="--a:&amp;quot;color:red">x</p>', { minifyCSS: true }],
+    ['<p style="--a:\'\\201C\'; background: url(https://example.com/a?b&amp;c)">x</p>', '<p style="--a:\'\\201C\';background:url(a?b&c)">x</p>', { minifyCSS: true, minifyURLs: 'https://example.com/' }],
+    ['<p style="--a: &quot;&amp;amp;&quot;">x</p>', '<p style="--a: &quot;&amp;amp;&quot;">x</p>', {}],
+    // What is left alone stays as written
+    ['<p style="--a: &quot;&amp;amp;&quot;">x</p>', '<p style="--a: &quot;&amp;amp;&quot;">x</p>', { minifyCSS: function(text) { return text; } }],
+    // `srcdoc` is not minified, so it gets no escapes written into it
+    ['<iframe srcdoc="<script>f(\'\\u0026lt;/script><img src=x onerror=g()>\')</script>"></iframe>', '<iframe srcdoc="<script>f(\'\\u0026lt;/script><img src=x onerror=g()>\')</script>"></iframe>', { minifyJS: true }],
+    ['<iframe srcdoc="<style>a{content:\'\\26 lt;/style><img src=x onerror=g()>\'}</style>"></iframe>', '<iframe srcdoc="<style>a{content:\'\\26 lt;/style><img src=x onerror=g()>\'}</style>"></iframe>', { minifyCSS: true }],
+    ['<iframe srcdoc="<a onclick=\'f(`\\u0026#96;);g()//`)\'>x</a>"></iframe>', '<iframe srcdoc="<a onclick=\'f(`\\u0026#96;);g()//`)\'>x</a>"></iframe>', { minifyJS: function(text) { return text.replace('\\u0026', '&'); } }]
+  ].forEach(function(test) {
+    assert.equal(minify(test[0], test[2]), test[1]);
+  });
+});
+
+QUnit.test('escaped ampersands stay escaped where a custom fragment may complete a character reference', function(assert) {
+  var all = { decodeEntities: true, minifyCSS: true, minifyJS: true };
+  ['&amp;', '&amp', '&#38;', '&#038;', '&#x26;'].forEach(function(amp) {
+    [
+      '<p style="--a: \'' + amp + '<?= $a ?>\'">x</p>',
+      '<p style="--a: \'' + amp + 'copy<?= $a ?>\'">x</p>',
+      '<p style="--a: \'' + amp + '#<%= a %>39;\'">x</p>',
+      '<p onclick="f( \'' + amp + '<?= $a ?>\' )">x</p>'
+    ].forEach(function(input) {
+      assert.equal(minify(input, { minifyCSS: true, minifyJS: true }), input);
+      assert.equal(minify(input, all), input);
+    });
+    var title = '<p title="' + amp + '<?= $a ?>">x</p>';
+    assert.equal(minify(title, all), title);
+  });
+
+  // The same goes for ignored blocks
+  var ignore = '<!-- htmlmin:ignore -->';
+  [
+    ['&amp;' + ignore + 'lt;' + ignore, '&amp;lt;'],
+    ['&amp;l' + ignore + 't' + ignore + ';', '&amp;lt;'],
+    ['&#38;#' + ignore + '60;' + ignore, '&#38;#60;']
+  ].forEach(function(test) {
+    [false, true].forEach(function(decodeEntities) {
+      var options = {
+        decodeEntities: decodeEntities,
+        minifyCSS: function(css) {
+          return css.replace(': ', ':');
+        },
+        minifyJS: function(js) {
+          return js.replace('( ', '(');
+        }
+      };
+      assert.equal(minify('<p style="--a: \'' + test[0] + '\'">x</p>', options), '<p style="--a: \'' + test[1] + '\'">x</p>');
+      assert.equal(minify('<p onclick="f( \'' + test[0] + '\')">x</p>', options), '<p onclick="f( \'' + test[1] + '\')">x</p>');
+      assert.equal(minify('<p title="' + test[0] + '">x</p>', options), '<p title="' + test[1] + '">x</p>');
+    });
+  });
+
+  // References that templates write themselves stay, too; whitespace rules a reference out
+  assert.equal(minify('<p title="&lt;&#x<?= $a ?>;">x</p>', all), '<p title="<&#x<?= $a ?>;">x</p>');
+  assert.equal(minify('<p title="a &amp; <?= $a ?>">x</p>', all), '<p title="a & <?= $a ?>">x</p>');
+
+  // Everything else still applies
+  function minifyURLs(url) {
+    return url.replace('https://example.com', '');
+  }
+  var link = '<a href="https://example.com/?a&amp;<?= $a ?>">x</a>';
+  [false, true].forEach(function(decodeEntities) {
+    assert.equal(minify(link, { decodeEntities: decodeEntities, minifyURLs: minifyURLs }), '<a href="/?a&amp;<?= $a ?>">x</a>');
+  });
+});
+
+QUnit.test('escaped template delimiters in style attributes stay escaped', function(assert) {
+  [
+    ['\'&lt;?= 1 ?&gt;\'; color: red', '\'&lt;?= 1 ?>\';color:red'],
+    ['\'&lt;%= 1 %&gt;\'; color: red', '\'&lt;%= 1 %>\';color:red'],
+    ['\'&lt;!-- htmlmin:ignore --&gt;\'; color: red', '\'&lt;!-- htmlmin:ignore -->\';color:red'],
+    // clean-css leaves CSS escapes as written
+    ['\'\\3c?= 1 ?&gt;\'; color: red', '\'\\3c?= 1 ?>\';color:red']
+  ].forEach(function(test) {
+    assert.equal(minify('<p style="--a: ' + test[0] + '">x</p>', { minifyCSS: true }), '<p style="--a:' + test[1] + '">x</p>');
+  });
+
+  // Delimiters that `ignoreCustomFragments` may name
+  [
+    ['&#123;&#123;', '&#125;&#125;'],
+    ['&lbrace;&percnt;', '&percnt;&rbrace;'],
+    ['&#x5b;&#x5b', '&#93;&#93;'],
+    ['&lt;&#35;', '&#35;&gt;']
+  ].forEach(function(delimiters) {
+    var output = minify('<p style="--a: \'' + delimiters[0] + ' a ' + delimiters[1] + '\'; width: 1%">x</p>', {
+      minifyCSS: function(css) {
+        return css.replace(/: /g, ':');
+      }
+    });
+    assert.ok(!/\{\{|\{%|\[\[|<#/.test(output), output);
+    assert.ok(/--a:'/.test(output), output);
+  });
+  assert.equal(
+    minify('<p style="--a: \'&#123;&#123;a&#125;&#125;\'; color: #fff">x</p>', { minifyCSS: true }),
+    '<p style="--a:\'&#123;&#123;a&#125;&#125;\';color:#fff">x</p>'
+  );
+
+  // Blocks that are ignored are put back
+  var block = '<!-- htmlmin:ignore -->b<!-- htmlmin:ignore -->';
+  assert.equal(
+    minify('<p style="--a: \'a' + block + 'c &lt;!-- htmlmin:ignore --&gt;\'">x</p>', { minifyCSS: true }),
+    '<p style="--a:\'abc &lt;!-- htmlmin:ignore -->\'">x</p>'
+  );
+  assert.equal(
+    minify('<p style="--a: \'a' + block + 'c\'">x</p>', {
+      minifyCSS: function(css) {
+        return css.replace(': ', ':');
+      }
+    }),
+    '<p style="--a:\'abc\'">x</p>'
+  );
 });
 
 QUnit.test('tests from PHPTAL', function(assert) {
