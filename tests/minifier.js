@@ -4281,6 +4281,22 @@ QUnit.test('long runs that a pattern matches in part are processed in linear tim
   });
 });
 
+QUnit.test('end tags with long names that never close are processed in linear time', function(assert) {
+  assertLinearGrowth(assert, function(count) {
+    minifyOrError('</' + 'a'.repeat(count));
+  }, 40000, 'Processing an unclosed end tag');
+  assertLinearGrowth(assert, function(count) {
+    minifyOrError('<p>x</a:' + 'b'.repeat(count));
+  }, 40000, 'Processing an unclosed prefixed end tag');
+  assertLinearGrowth(assert, function(count) {
+    minifyOrError('<p>x</' + 'a:b'.repeat(count));
+  }, 20000, 'Processing an unclosed end tag with many prefixes');
+  var error = minifyOrError('</' + 'a'.repeat(40000));
+  assert.ok(error instanceof Error && /Parse Error/.test(error.message), 'An unclosed end tag is still a parse error');
+  assert.equal(minify('<a:b>x</a:b>'), '<a:b>x</a:b>');
+  assert.equal(minify('<div>x</div >'), '<div>x</div>');
+});
+
 QUnit.test('whitespace and values are processed as before without patterns that need a run to end somewhere', function(assert) {
   assert.equal(minify('<meta name="viewport" content="width=0100, initial-scale=1.50">'), '<meta name="viewport" content="width=0100,initial-scale=1.5">');
   assert.equal(minify('<script type="text/javascript ;  charset=utf-8"></script>'), '<script type="text/javascript;charset=utf-8"></script>');
