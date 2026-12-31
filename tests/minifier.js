@@ -4003,3 +4003,157 @@ QUnit.test('minify Content-Security-Policy', function(assert) {
   input = '<meta http-equiv="content-security-policy" content="default-src \'self\'; img-src https://*;">';
   assert.equal(minify(input), input);
 });
+
+// Runs `run` on `count` and on a quarter of that, the least time of two runs each: Work in
+// proportion to the input takes about four times as long on the larger input, where quadratic
+// work takes 16 times as long
+function assertLinearGrowth(assert, run, count, label) {
+  var small = Infinity, large = Infinity;
+  for (var i = 0; i < 2; i++) {
+    var start = Date.now();
+    run(count / 4);
+    small = Math.min(small, Date.now() - start);
+    start = Date.now();
+    run(count);
+    large = Math.min(large, Date.now() - start);
+  }
+  assert.ok(large <= 10 * small + 150, label + ': ' + small + ' ms for ' + count / 4 + ', ' + large + ' ms for ' + count);
+}
+
+// Minifies markup that may not be parsed
+function minifyOrError(input, options) {
+  try {
+    return minify(input, options);
+  }
+  catch (err) {
+    return err;
+  }
+}
+
+QUnit.test('long runs that a pattern matches in part are processed in linear time', function(assert) {
+  [
+    ['text', ' ', function(run) { return 'a' + run + 'b'; }, {}],
+    ['text, collapsing whitespace', ' ', function(run) { return 'a' + run + 'b'; }, { collapseWhitespace: true }],
+    ['text, collapsing whitespace conservatively', ' ', function(run) { return 'a' + run + 'b'; }, { collapseWhitespace: true, conservativeCollapse: true }],
+    ['text, preserving line breaks', ' ', function(run) { return 'a' + run + 'b'; }, { collapseWhitespace: true, preserveLineBreaks: true }],
+    ['line breaks, preserving line breaks', '\n', function(run) { return 'a' + run + 'b'; }, { collapseWhitespace: true, preserveLineBreaks: true }, 20000],
+    ['comment', ' ', function(run) { return '<!--a' + run + 'b-->'; }, {}],
+    ['attribute', ' ', function(run) { return '<p title="a' + run + 'b">x</p>'; }, {}],
+    ['`class` attribute', ' ', function(run) { return '<p class="a' + run + 'b">x</p>'; }, {}],
+    ['text beside a custom fragment', ' ', function(run) { return '<p>a' + run + 'b<?php c ?></p>'; }, {}],
+    ['custom fragment', ' ', function(run) { return '<p><?php a' + run + 'b ?></p>'; }, { collapseWhitespace: true }],
+    ['`srcset` whitespace', ' ', function(run) { return '<img srcset="a' + run + 'b">'; }, {}],
+    ['`srcset` commas', ',', function(run) { return '<img srcset="a' + run + 'b, c">'; }, {}],
+    ['script `type`', ' ', function(run) { return '<script type="a' + run + 'b"></script>'; }, {}],
+    ['`style` attribute', ' ', function(run) { return '<p style="a:b' + run + 'c;">x</p>'; }, {}],
+    ['`media` attribute', ' ', function(run) { return '<style media="a' + run + 'b"></style>'; }, { minifyCSS: true }],
+    ['viewport `meta`', '1', function(run) { return '<meta name="viewport" content="' + run + '">'; }, {}],
+    ['no-break spaces', '\xA0', function(run) { return '<p>a' + run + 'b</p>'; }, { collapseWhitespace: true }],
+    ['text before a removed comment', '\u3000', function(run) { return '<p>a' + run + 'b<!-- c --> d</p>'; }, { collapseWhitespace: true, removeComments: true }],
+    ['script in a comment', '\n', function(run) { return '<script><!--' + run + 'a()</script>'; }, { minifyJS: true }],
+    ['CSS `url()`', 'url(', function(run) { return '<style>a{b:' + run + '}</style>'; }, { minifyCSS: true, minifyURLs: true }, 8000],
+    ['CSS `url()` in a comment', 'url(', function(run) { return '<style>/*' + run + '*/</style>'; }, { minifyCSS: true }, 12000],
+    ['CSS `url()` with whitespace', ' ', function(run) { return '<style>a{b:url(a' + run + 'b)}</style>'; }, { minifyCSS: true }]
+  ].forEach(function(test) {
+    var unit = test[1], toInput = test[2], options = test[3];
+    assertLinearGrowth(assert, function(count) {
+      minify(toInput(unit.repeat(count)), options);
+    }, test[4] || 50000, 'Processing ' + test[0]);
+  });
+});
+
+QUnit.test('whitespace and values are processed as before without patterns that need a run to end somewhere', function(assert) {
+  assert.equal(minify('<meta name="viewport" content="width=0100, initial-scale=1.50">'), '<meta name="viewport" content="width=0100,initial-scale=1.5">');
+  assert.equal(minify('<script type="text/javascript ;  charset=utf-8"></script>'), '<script type="text/javascript;charset=utf-8"></script>');
+  assert.equal(minify('<p style="color: red  ;">x</p>'), '<p style="color: red;">x</p>');
+  assert.equal(minify('<img srcset="a.png  1x , b.png 2x,c.png,  d.png   100w">'), '<img srcset="a.png, b.png 2x,c.png, d.png 100w">');
+  assert.equal(minify('<p>  \xA0  a  \xA0  </p>', { collapseWhitespace: true }), '<p>\xA0 a \xA0</p>');
+
+  // A function gets each URL as written
+  var urls = [];
+  minify('<style>a{b:url( "a.png" );c:url(b c.png);d:url(d(e.png);e:url(f\n);f:url(\'g\\\'h\');g:url(i</style>', {
+    minifyCSS: true,
+    minifyURLs: function(url) {
+      urls.push(url);
+      return url;
+    }
+  });
+  assert.deepEqual(urls, ['a.png', 'b c.png', 'd(e.png', 'f', 'g\\\'h']);
+});
+
+QUnit.test('end tags with quoted values are read in linear time', function(assert) {
+  ['</b a="<">', '</b a=">', '</b a=\'<b>"', '</b "<', '</b a="'].forEach(function(run) {
+    assertLinearGrowth(assert, function(count) {
+      minifyOrError(run.repeat(count));
+    }, 10000, 'Reading `' + run + '`');
+    assertLinearGrowth(assert, function(count) {
+      minifyOrError('<textarea>' + run.repeat(count));
+    }, 10000, 'Reading `' + run + '` in `textarea`');
+    // The content of `script` and `style` elements runs to an end tag of their own
+    ['script', 'style'].forEach(function(tag) {
+      var endTags = run.replace('</b', '</' + tag);
+      assertLinearGrowth(assert, function(count) {
+        minifyOrError('<' + tag + '>' + endTags.repeat(count));
+      }, 10000, 'Reading `' + endTags + '` in `' + tag + '`');
+    });
+  });
+  ['script', 'style'].forEach(function(tag) {
+    assertLinearGrowth(assert, function(count) {
+      minifyOrError('<' + tag + '>' + 'a'.repeat(count));
+    }, 50000, 'Reading `' + tag + '` without an end tag');
+  });
+});
+
+QUnit.test('elements inside nested noframes elements are closed in linear time', function(assert) {
+  assertLinearGrowth(assert, function(count) {
+    minify('<noframes>'.repeat(count) + '<b>x</b>'.repeat(count));
+  }, 20000, 'Closing elements');
+});
+
+QUnit.test('text before htmlmin:ignore comments is read in linear time', function(assert) {
+  ['a', '<', 'a<!-- htmlmin:ignore -->', '<a b= '].forEach(function(run) {
+    assertLinearGrowth(assert, function(count) {
+      minify(run.repeat(count) + '<!-- htmlmin:ignore -->' + run.repeat(count) + '<!-- htmlmin:ignore -->', { continueOnParseError: true });
+    }, 10000, 'Reading `' + run + '`');
+  });
+});
+
+QUnit.test('stray end tags in deeply nested elements are read in linear time', function(assert) {
+  // Not open, out of scope, behind a special element, and beyond a table
+  [
+    ['', '<div>', '</b>'],
+    ['<p><button>', '<div>', '</p>'],
+    ['<x-a><div>', '<span>', '</x-a><i></i>'],
+    ['<b><table><tr><td>', '<span>', '</b>']
+  ].forEach(function(test) {
+    assertLinearGrowth(assert, function(count) {
+      minify(test[0] + test[1].repeat(count) + test[2].repeat(count));
+    }, 10000, 'Reading `' + test[2] + '`');
+  });
+});
+
+QUnit.test('whitespace between elements that do not render is collapsed in linear time', function(assert) {
+  ['<script>x</script>', '<link rel="x">'].forEach(function(element) {
+    assertLinearGrowth(assert, function(count) {
+      minify('<p>' + (element + ' ').repeat(count) + 'x', { collapseWhitespace: true });
+    }, 4000, 'Processing `' + element + '`');
+  });
+});
+
+QUnit.test('whitespace before nested end tags is trimmed in linear time', function(assert) {
+  [{ collapseWhitespace: true }, { collapseWhitespace: true, preserveLineBreaks: true }].forEach(function(options) {
+    assertLinearGrowth(assert, function(depth) {
+      minify('<b>'.repeat(depth) + 'x' + ' </b>'.repeat(depth), options);
+    }, 4000, 'Minifying');
+    assertLinearGrowth(assert, function(depth) {
+      minify('<div>'.repeat(depth) + 'x' + '</div>'.repeat(depth), options);
+    }, 10000, 'Minifying nested `div` elements');
+  });
+  assertLinearGrowth(assert, function(depth) {
+    minify('<b>'.repeat(depth) + 'x' + ' <!-- --></b>'.repeat(depth), { collapseWhitespace: true, removeComments: true });
+  }, 4000, 'Minifying');
+  // Text that comes after inline elements is judged by how what came before ends
+  assertLinearGrowth(assert, function(count) {
+    minify('<b>a</b>'.repeat(count), { collapseWhitespace: true });
+  }, 32000, 'Minifying inline elements');
+});

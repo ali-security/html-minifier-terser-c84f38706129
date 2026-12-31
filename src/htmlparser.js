@@ -96,6 +96,16 @@ var nonPhrasing = makeMap('address,article,aside,base,blockquote,body,caption,co
 
 var reCache = {};
 
+// What a `script` or `style` element holds, up to the first end tag of its name that a `>` follows,
+// and how far that end tag reaches (or `null`); a search, as `([\s\S]*?)</tag[^>]*>` would try
+// every position of content without such an end tag, and every one of its end tags without a `>`
+function findRawTextEnd(html, tag) {
+  var reEndTag = reCache[tag] || (reCache[tag] = new RegExp('</' + tag, 'i'));
+  var match = reEndTag.exec(html);
+  var end = match ? html.indexOf('>', match.index + match[0].length) : -1;
+  return end === -1 ? null : { content: html.slice(0, match.index), length: end + 1 };
+}
+
 function attrForHandler(handler) {
   var pattern = singleAttrIdentifier.source +
                 '(?:\\s*(' + joinSingleAttrAssigns(handler) + ')' +
@@ -125,6 +135,9 @@ function joinSingleAttrAssigns(handler) {
 
 function HTMLParser(html, handler) {
   var stack = [], lastTag;
+  // Where in `stack` the elements of each name stand, so that finding one takes no walk down it
+  // (which would take quadratic time on stray end tags in deeply nested elements)
+  var stackPositions = Object.create(null);
   var attribute = attrForHandler(handler);
   var last, prevTag, nextTag;
   // Where in the input what is parsed now starts
@@ -258,25 +271,25 @@ function HTMLParser(html, handler) {
     }
     else {
       var stackedTag = lastTag.toLowerCase();
-      var reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('([\\s\\S]*?)</' + stackedTag + '[^>]*>', 'i'));
-      var rawText = reStackedTag.exec(html);
-      if (keepsRest(index + (rawText ? rawText[1].length : html.length))) {
+      var rawText = findRawTextEnd(html, stackedTag);
+      if (keepsRest(index + (rawText ? rawText.content.length : html.length))) {
         break;
       }
 
-      html = html.replace(reStackedTag, function(all, text) {
+      if (rawText) {
+        var rawContent = rawText.content;
         if (stackedTag !== 'script' && stackedTag !== 'style' && stackedTag !== 'noscript') {
-          text = text
+          rawContent = rawContent
             .replace(/<!--([\s\S]*?)-->/g, '$1')
             .replace(/<!\[CDATA\[([\s\S]*?)]]>/g, '$1');
         }
 
         if (handler.chars) {
-          handler.chars(text);
+          handler.chars(rawContent);
         }
 
-        return '';
-      });
+        html = html.slice(rawText.length);
+      }
 
       parseEndTag('</' + stackedTag + '>', stackedTag);
     }
@@ -311,7 +324,7 @@ function HTMLParser(html, handler) {
   function keepRest() {
     handler.rest(fullHtml.slice(index));
     html = '';
-    stack.length = 0;
+    truncateStack(0);
     lastTag = '';
     kept = true;
   }
@@ -373,7 +386,7 @@ function HTMLParser(html, handler) {
       }
       if (tagName === 'col' && findTag('colgroup') < 0) {
         lastTag = 'colgroup';
-        stack.push({ tag: lastTag, attrs: [] });
+        pushStack({ tag: lastTag, attrs: [] });
         if (handler.start) {
           handler.start(lastTag, [], false, '');
         }
@@ -460,7 +473,7 @@ function HTMLParser(html, handler) {
     });
 
     if (!unary) {
-      stack.push({ tag: tagName, attrs: attrs });
+      pushStack({ tag: tagName, attrs: attrs });
       lastTag = tagName;
       unarySlash = '';
     }
@@ -470,15 +483,23 @@ function HTMLParser(html, handler) {
     }
   }
 
-  function findTag(tagName) {
-    var pos;
-    var needle = tagName.toLowerCase();
-    for (pos = stack.length - 1; pos >= 0; pos--) {
-      if (stack[pos].tag.toLowerCase() === needle) {
-        break;
-      }
+  function pushStack(entry) {
+    var needle = entry.tag.toLowerCase();
+    (stackPositions[needle] || (stackPositions[needle] = [])).push(stack.length);
+    stack.push(entry);
+  }
+
+  function truncateStack(length) {
+    for (var i = stack.length - 1; i >= length; i--) {
+      stackPositions[stack[i].tag.toLowerCase()].pop();
     }
-    return pos;
+    stack.length = length;
+  }
+
+  // The position of the innermost open element of the name, or -1
+  function findTag(tagName) {
+    var positions = stackPositions[tagName.toLowerCase()];
+    return positions && positions.length ? positions[positions.length - 1] : -1;
   }
 
   function parseEndTag(tag, tagName) {
@@ -510,7 +531,7 @@ function HTMLParser(html, handler) {
       }
 
       // Remove the open elements from the stack
-      stack.length = pos;
+      truncateStack(pos);
       lastTag = pos && stack[pos - 1].tag;
       if (fallbackIndex >= pos) {
         fallbackIndex = -1;

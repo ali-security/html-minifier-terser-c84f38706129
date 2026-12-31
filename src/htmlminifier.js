@@ -8,28 +8,83 @@ var TokenChain = require('./tokenchain');
 var Terser = require('terser');
 var utils = require('./utils');
 
+// Patterns that need a run to end somewhere (`/\s+$/`, `/(\xA0+)[^\xA0]+/g`) try every position
+// of a run that doesn't end there, which takes quadratic time, so such ends are found by loops,
+// or by patterns that start at what ends the run
+
+function isAsciiWhitespace(code) {
+  return code === 32 || code === 10 || code === 13 || code === 9 || code === 12;
+}
+
+function isWhitespaceOrNbsp(code) {
+  return isAsciiWhitespace(code) || code === 160;
+}
+
+// Where the run of trailing characters that `takes` takes starts
+function trailingRunStart(str, takes) {
+  var end = str.length;
+  while (end > 0 && takes(str.charCodeAt(end - 1))) {
+    end--;
+  }
+  return end;
+}
+
+var RE_SPACE_CHAR = /\s/;
+
+// What `\s` matches
+function isSpace(code) {
+  return RE_SPACE_CHAR.test(String.fromCharCode(code));
+}
+
+// `str` without the whitespace `\s` matches at the end (as `str.replace(/\s+$/, '')`)
+function trimSpaceEnd(str) {
+  return str.slice(0, trailingRunStart(str, isSpace));
+}
+
 function trimWhitespace(str) {
-  return str && str.replace(/^[ \n\r\t\f]+/, '').replace(/[ \n\r\t\f]+$/, '');
+  if (!str) {
+    return str;
+  }
+  str = str.replace(/^[ \n\r\t\f]+/, '');
+  return str.slice(0, trailingRunStart(str, isAsciiWhitespace));
+}
+
+// A run of whitespace and no-break spaces, where every run of other whitespace becomes a space
+// (no-break spaces stay)
+function collapseNbspRun(spaces) {
+  return spaces.replace(/[^\xA0]+/g, ' ');
 }
 
 function collapseWhitespaceAll(str) {
   // Non-breaking space is specifically handled inside the replacer function here:
   return str && str.replace(/[ \n\r\t\f\xA0]+/g, function(spaces) {
-    return spaces === '\t' ? '\t' : spaces.replace(/(^|\xA0+)[^\xA0]+/g, '$1 ');
+    return spaces === '\t' ? '\t' : collapseNbspRun(spaces);
   });
+}
+
+// Whether the run of ASCII whitespace from `start` to `end` holds a line break
+function holdsLineBreak(str, start, end) {
+  return /[\n\r]/.test(str.slice(start, end));
 }
 
 function collapseWhitespace(str, options, trimLeft, trimRight, collapseAll) {
   var lineBreakBefore = '', lineBreakAfter = '';
 
   if (options.preserveLineBreaks) {
-    str = str.replace(/^[ \n\r\t\f]*?[\n\r][ \n\r\t\f]*/, function() {
+    // Leading and trailing whitespace with a line break goes, for a line break
+    var leadEnd = 0;
+    while (leadEnd < str.length && isAsciiWhitespace(str.charCodeAt(leadEnd))) {
+      leadEnd++;
+    }
+    if (holdsLineBreak(str, 0, leadEnd)) {
       lineBreakBefore = '\n';
-      return '';
-    }).replace(/[ \n\r\t\f]*?[\n\r][ \n\r\t\f]*$/, function() {
+      str = str.slice(leadEnd);
+    }
+    var trailStart = trailingRunStart(str, isAsciiWhitespace);
+    if (holdsLineBreak(str, trailStart, str.length)) {
       lineBreakAfter = '\n';
-      return '';
-    });
+      str = str.slice(0, trailStart);
+    }
   }
 
   if (trimLeft) {
@@ -39,19 +94,30 @@ function collapseWhitespace(str, options, trimLeft, trimRight, collapseAll) {
       if (conservative && spaces === '\t') {
         return '\t';
       }
-      return spaces.replace(/^[^\xA0]+/, '').replace(/(\xA0+)[^\xA0]+/g, '$1 ') || (conservative ? ' ' : '');
+      return collapseNbspRun(spaces.replace(/^[^\xA0]+/, '')) || (conservative ? ' ' : '');
     });
   }
 
   if (trimRight) {
-    // Non-breaking space is specifically handled inside the replacer function here:
-    str = str.replace(/[ \n\r\t\f\xA0]+$/, function(spaces) {
+    var spacesStart = trailingRunStart(str, isWhitespaceOrNbsp);
+    if (spacesStart < str.length) {
+      var spaces = str.slice(spacesStart);
       var conservative = !lineBreakAfter && options.conservativeCollapse;
+      var trimmed;
       if (conservative && spaces === '\t') {
-        return '\t';
+        trimmed = '\t';
       }
-      return spaces.replace(/[^\xA0]+(\xA0+)/g, ' $1').replace(/[^\xA0]+$/, '') || (conservative ? ' ' : '');
-    });
+      else {
+        // Non-breaking space is specifically handled here: The run of other whitespace
+        // after the last one goes
+        trimmed = collapseNbspRun(spaces);
+        if (spaces.charCodeAt(spaces.length - 1) !== 160) {
+          trimmed = trimmed.slice(0, -1);
+        }
+        trimmed = trimmed || (conservative ? ' ' : '');
+      }
+      str = str.slice(0, spacesStart) + trimmed;
+    }
   }
 
   if (collapseAll) {
@@ -264,6 +330,46 @@ function isSrcset(attrName, tag) {
   return attrName === 'srcset' && srcsetTags(tag);
 }
 
+// The candidates of a `srcset` value, split at each comma with whitespace before or after it,
+// which goes with it (as `value.split(/\s+,\s*|\s*,\s+/)`, which would try every position of a
+// whitespace run that no comma follows)
+function splitSrcset(value) {
+  var candidates = [];
+  var start = 0;
+  for (var comma = value.indexOf(','); comma !== -1; comma = value.indexOf(',', comma + 1)) {
+    var before = comma;
+    while (before > start && isSpace(value.charCodeAt(before - 1))) {
+      before--;
+    }
+    var after = comma + 1;
+    while (after < value.length && isSpace(value.charCodeAt(after))) {
+      after++;
+    }
+    if (before < comma || after > comma + 1) {
+      candidates.push(value.slice(start, before));
+      start = after;
+      comma = after - 1;
+    }
+  }
+  candidates.push(value.slice(start));
+  return candidates;
+}
+
+// The descriptor at the end of a `srcset` candidate, after the whitespace before it, as
+// `candidate.match(/\s+([1-9][0-9]*w|[0-9]+(?:\.[0-9]+)?x)$/)` (which would try every position
+// of a whitespace run that no descriptor follows)
+function matchSrcsetDescriptor(candidate) {
+  var descriptorStart = candidate.length;
+  while (descriptorStart > 0 && !isSpace(candidate.charCodeAt(descriptorStart - 1))) {
+    descriptorStart--;
+  }
+  var descriptor = candidate.slice(descriptorStart);
+  if (!descriptorStart || !/^(?:[1-9][0-9]*w|[0-9]+(?:\.[0-9]+)?x)$/.test(descriptor)) {
+    return null;
+  }
+  return [candidate.slice(trailingRunStart(candidate.slice(0, descriptorStart), isSpace)), descriptor];
+}
+
 // Named character references that HTML resolves without a semicolon
 var LEGACY_REFERENCE_NAMES = 'Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt';
 // Ampersands text would read as starting a character reference, for `&amp` to precede
@@ -346,7 +452,7 @@ function cleanAttributeValue(tag, attrName, attrValue, options, attrs, markers) 
     attrValue = trimWhitespace(attrValue);
     if (attrValue) {
       if (/;$/.test(attrValue) && !/&#?[0-9a-zA-Z]+;$/.test(attrValue)) {
-        attrValue = attrValue.replace(/\s*;$/, ';');
+        attrValue = trimSpaceEnd(attrValue.slice(0, -1)) + ';';
       }
       if (options.minifyCSS === identity) {
         return attrValue;
@@ -374,10 +480,10 @@ function cleanAttributeValue(tag, attrName, attrValue, options, attrs, markers) 
   }
   else if (isSrcset(attrName, tag)) {
     // https://html.spec.whatwg.org/multipage/embedded-content.html#attr-img-srcset
-    attrValue = trimWhitespace(attrValue).split(/\s+,\s*|\s*,\s+/).map(function(candidate) {
+    attrValue = splitSrcset(trimWhitespace(attrValue)).map(function(candidate) {
       var url = candidate;
       var descriptor = '';
-      var match = candidate.match(/\s+([1-9][0-9]*w|[0-9]+(?:\.[0-9]+)?x)$/);
+      var match = matchSrcsetDescriptor(candidate);
       if (match) {
         url = url.slice(0, -match[0].length);
         var num = +match[1].slice(0, -1);
@@ -390,11 +496,14 @@ function cleanAttributeValue(tag, attrName, attrValue, options, attrs, markers) 
     }).join(', ');
   }
   else if (isMetaViewport(tag, attrs) && attrName === 'content') {
-    attrValue = attrValue.replace(/\s+/g, '').replace(/[0-9]+\.[0-9]+/g, function(numString) {
+    // Each run of digits is matched whole, with or without a fraction, as `[0-9]+\.[0-9]+`
+    // tries every digit of a run that no fraction follows
+    attrValue = attrValue.replace(/\s+/g, '').replace(/[0-9]+(?:\.[0-9]+)?/g, function(numString) {
       // "0.90000" -> "0.9"
       // "1.0" -> "1"
       // "1.0001" -> "1.0001" (unchanged)
-      return (+numString).toString();
+      // "10" -> "10" (unchanged)
+      return numString.indexOf('.') === -1 ? numString : (+numString).toString();
     });
   }
   else if (isContentSecurityPolicy(tag, attrs) && attrName.toLowerCase() === 'content') {
@@ -404,7 +513,14 @@ function cleanAttributeValue(tag, attrName, attrValue, options, attrs, markers) 
     attrValue = attrValue.replace(/\n+|\r+|\s{2,}/g, '');
   }
   else if (tag === 'script' && attrName === 'type') {
-    attrValue = trimWhitespace(attrValue.replace(/\s*;\s*/g, ';'));
+    // Whitespace around each `;` goes (as with `/\s*;\s*/g`, which would try every position
+    // of a whitespace run that no `;` follows)
+    attrValue = trimWhitespace(attrValue.split(';').map(function(part, index, parts) {
+      if (index > 0) {
+        part = part.replace(/^\s+/, '');
+      }
+      return index < parts.length - 1 ? trimSpaceEnd(part) : part;
+    }).join(';'));
   }
   else if (isMediaQuery(tag, attrs, attrName)) {
     attrValue = trimWhitespace(attrValue);
@@ -459,7 +575,12 @@ function unwrapCSS(text, type) {
       matches = text.match(/^\*\{([\s\S]*)\}$/);
       break;
     case 'media':
-      matches = text.match(/^@media ([\s\S]*?)\s*{[\s\S]*}$/);
+      // The query ends at the first brace, without the whitespace before it (as with
+      // `([\s\S]*?)\s*{`, which would try every position of a whitespace run in the query)
+      matches = text.match(/^@media ([^{]*){[\s\S]*}$/);
+      if (matches) {
+        matches[1] = trimSpaceEnd(matches[1]);
+      }
       break;
   }
   return matches ? matches[1] : text;
@@ -792,6 +913,127 @@ function identity(value) {
   return value;
 }
 
+// What `.` doesn't match
+function isLineTerminator(char) {
+  return char === '\n' || char === '\r' || char === '\u2028' || char === '\u2029';
+}
+
+// Where the whitespace from `index` on ends
+function skipSpace(text, index) {
+  while (index < text.length && RE_SPACE_CHAR.test(text.charAt(index))) {
+    index++;
+  }
+  return index;
+}
+
+// Reads the URL of a `url()` in CSS from `start` on, up to the first `quote` (if any) that
+// whitespace and a `)` follow; a backslash escapes the character after it, which then doesn't end
+// the URL, and the URL doesn't reach past the end of the line. Returns where the URL and the
+// `url()` end, or, with `end` -1, where the read failed.
+function readURL(text, start, quote) {
+  var index = start;
+  while (index < text.length) {
+    var char = text.charAt(index);
+    if (char === '\\') {
+      if (index + 1 === text.length || isLineTerminator(text.charAt(index + 1))) {
+        break;
+      }
+      index += 2;
+    }
+    else if (quote) {
+      if (isLineTerminator(char)) {
+        break;
+      }
+      if (char === quote) {
+        var quoteEnd = skipSpace(text, index + 1);
+        if (text.charAt(quoteEnd) === ')') {
+          return { end: index, close: quoteEnd + 1 };
+        }
+      }
+      index++;
+    }
+    else if (char === ')') {
+      return { end: index, close: index + 1 };
+    }
+    else if (RE_SPACE_CHAR.test(char)) {
+      var spaceEnd = skipSpace(text, index);
+      if (text.charAt(spaceEnd) === ')') {
+        return { end: index, close: spaceEnd + 1 };
+      }
+      // Otherwise the URL takes in the whitespace, up to a line terminator
+      while (index < spaceEnd && !isLineTerminator(text.charAt(index))) {
+        index++;
+      }
+      if (index < spaceEnd) {
+        break;
+      }
+    }
+    else {
+      index++;
+    }
+  }
+  return { end: -1, failedAt: index };
+}
+
+// Removes the `-->` on a last line of its own that hid a script from old browsers, from the line
+// break before it on (as `code.replace(/\n\s*-->\s*$/, '')`, which would try every line break of
+// a run that no `-->` follows)
+function removeCommentEnd(code) {
+  var trimmed = trimSpaceEnd(code);
+  if (trimmed.slice(-3) !== '-->') {
+    return code;
+  }
+  var rest = trimmed.slice(0, -3);
+  var lineBreak = rest.indexOf('\n', trimSpaceEnd(rest).length);
+  return lineBreak === -1 ? code : code.slice(0, lineBreak);
+}
+
+// Replaces each `url()` in CSS as `text.replace(/(url\s*\(\s*)("|'|)((?:\\.|[^\\\n\r\u2028\u2029])*?)\2(\s*\))/ig, replacer)`
+// would. That pattern searches the rest of the line again for every `url(` on it that nothing
+// closes, which takes quadratic time, while a read here that failed for a quote (or none) at a
+// position makes any later read for it up to there fail alike: It would go the same way from there.
+function replaceURLs(text, replacer) {
+  var reStart = /url\s*\(\s*/ig;
+  var failedAt = { '': -1, '"': -1, '\'': -1 };
+  var result = '';
+  var last = 0;
+  for (var match = reStart.exec(text); match; match = reStart.exec(text)) {
+    var urlStart = reStart.lastIndex;
+    var quote = text.charAt(urlStart);
+    var url = null;
+    if ((quote === '"' || quote === '\'') && failedAt[quote] < urlStart + 1) {
+      url = readURL(text, urlStart + 1, quote);
+      url.start = urlStart + 1;
+    }
+    if (!url || url.end === -1) {
+      if (url) {
+        failedAt[quote] = url.failedAt;
+      }
+      quote = '';
+      url = failedAt[''] < urlStart ? readURL(text, urlStart, '') : null;
+      if (url) {
+        url.start = urlStart;
+        if (url.end === -1) {
+          failedAt[''] = url.failedAt;
+          url = null;
+        }
+      }
+    }
+    if (url) {
+      result += text.slice(last, match.index) + replacer(
+        text.slice(match.index, url.close),
+        text.slice(match.index, urlStart),
+        quote,
+        text.slice(url.start, url.end),
+        text.slice(url.end + quote.length, url.close)
+      );
+      last = url.close;
+      reStart.lastIndex = last;
+    }
+  }
+  return result + text.slice(last);
+}
+
 function processOptions(values) {
   var options = {
     name: function(name) {
@@ -837,7 +1079,7 @@ function processOptions(values) {
       }
       options.minifyCSS = function(text, type) {
         // A backslash escapes the character after it, which then doesn't end the URL
-        text = text.replace(/(url\s*\(\s*)("|'|)((?:\\.|[^\\\n\r\u2028\u2029])*?)\2(\s*\))/ig, function(match, prefix, quote, url, suffix) {
+        text = replaceURLs(text, function(match, prefix, quote, url, suffix) {
           // The built-in URL minifier would read CSS escapes as slashes
           if (options.minifyURLs === relateURLs && url.indexOf('\\') !== -1) {
             return match;
@@ -862,7 +1104,7 @@ function processOptions(values) {
       (value.parse || (value.parse = {})).bare_returns = false;
       options.minifyJS = function(text, inline) {
         var start = text.match(/^\s*<!--.*/);
-        var code = start ? text.slice(start[0].length).replace(/\n\s*-->\s*$/, '') : text;
+        var code = start ? removeCommentEnd(text.slice(start[0].length)) : text;
         value.parse.bare_returns = inline;
         var result = Terser.minify(code, value);
         if (result.error) {
@@ -897,6 +1139,29 @@ function processOptions(values) {
     }
   });
   return options;
+}
+
+// Replaces what the global `pattern` matches in `str`, with the whitespace before it, as a
+// leading `(\s*)` on `pattern` would (`replacer` gets that whitespace after the match, then the
+// groups); walking back from a match finds it, where such a `(\s*)` would try every position of
+// a whitespace run that no match follows
+function replaceWithSpaceBefore(str, pattern, replacer) {
+  var result = '';
+  var last = 0;
+  pattern.lastIndex = 0;
+  for (var match = pattern.exec(str); match; match = pattern.exec(str)) {
+    var start = match.index;
+    while (start > last && RE_SPACE_CHAR.test(str.charAt(start - 1))) {
+      start--;
+    }
+    var prefix = str.slice(start, match.index);
+    result += str.slice(last, start) + replacer.apply(null, [prefix + match[0], prefix].concat(match.slice(1)));
+    last = pattern.lastIndex;
+    if (!match[0]) {
+      pattern.lastIndex++;
+    }
+  }
+  return result + str.slice(last);
 }
 
 function uniqueId(value) {
@@ -1013,6 +1278,13 @@ function minify(value, options, partialMarkup) {
       uidIgnore,
       uidAttr,
       uidPattern,
+      // Where the last walk of `trimTrailingWhitespace` began and the entry it stopped at, with the
+      // last end tag it passed: What lies between, end tags and emptied text, a later walk that
+      // gets there passes over alike, until an entry up to there changes (each walk passing over
+      // all end tags before it would take quadratic time on deeply nested markup)
+      trimFrom = -1,
+      trimStop = -1,
+      trimRunEndTag = null,
       // How many elements are open whose end tag, in a script, ends them (see `RE_FALLBACK_END`),
       // in all and by name
       fallbackDepth = 0,
@@ -1049,17 +1321,19 @@ function minify(value, options, partialMarkup) {
     return re.source;
   });
   if (customFragments.length) {
-    var reCustomIgnore = new RegExp('\\s*(?:' + customFragments.join('|') + ')+\\s*', 'g');
+    // The whitespace before a fragment goes with it (see `replaceWithSpaceBefore`)
+    var reCustomIgnore = new RegExp('(?:' + customFragments.join('|') + ')+\\s*', 'g');
     // temporarily replace custom ignored fragments with unique attributes
-    value = value.replace(reCustomIgnore, function(match) {
+    value = replaceWithSpaceBefore(value, reCustomIgnore, function(match) {
       if (!uidAttr) {
         uidAttr = uniqueId(value);
-        uidPattern = new RegExp('(\\s*)' + uidAttr + '([0-9]+)' + uidAttr + '(\\s*)', 'g');
+        // Placeholders, with the whitespace after them (and before them, see `replaceWithSpaceBefore`)
+        uidPattern = new RegExp(uidAttr + '([0-9]+)' + uidAttr + '(\\s*)', 'g');
         // Unless enabled, `minifyCSS` stays `identity` for `style` attributes to be left as written
         if (options.minifyCSS && options.minifyCSS !== identity) {
           options.minifyCSS = (function(fn) {
             return function(text, type) {
-              text = text.replace(uidPattern, function(match, prefix, index) {
+              text = replaceWithSpaceBefore(text, uidPattern, function(match, prefix, index) {
                 var chunks = ignoredCustomMarkupChunks[+index];
                 return chunks[1] + uidAttr + index + uidAttr + chunks[2];
               });
@@ -1067,7 +1341,7 @@ function minify(value, options, partialMarkup) {
               new CleanCSS().minify(wrapCSS(text, type)).warnings.forEach(function(warning) {
                 var match = uidPattern.exec(warning);
                 if (match) {
-                  var id = uidAttr + match[2] + uidAttr;
+                  var id = uidAttr + match[1] + uidAttr;
                   text = text.replace(id, ignoreCSS(id));
                   ids.push(id);
                 }
@@ -1084,7 +1358,7 @@ function minify(value, options, partialMarkup) {
         if (options.minifyJS && options.minifyJS !== identity) {
           options.minifyJS = (function(fn) {
             return function(text, type) {
-              return fn(text.replace(uidPattern, function(match, prefix, index) {
+              return fn(replaceWithSpaceBefore(text, uidPattern, function(match, prefix, index) {
                 var chunks = ignoredCustomMarkupChunks[+index];
                 return chunks[1] + uidAttr + index + uidAttr + chunks[2];
               }), type);
@@ -1093,7 +1367,11 @@ function minify(value, options, partialMarkup) {
         }
       }
       var token = uidAttr + ignoredCustomMarkupChunks.length + uidAttr;
-      ignoredCustomMarkupChunks.push(/^(\s*)[\s\S]*?(\s*)$/.exec(match));
+      // The fragment, with the whitespace before and after it (as `/^(\s*)[\s\S]*?(\s*)$/`
+      // matches it, which would try every position of whitespace runs within it)
+      var leading = /^\s*/.exec(match)[0];
+      var rest = match.slice(leading.length);
+      ignoredCustomMarkupChunks.push([match, leading, rest.slice(trimSpaceEnd(rest).length)]);
       return '\t' + token + '\t';
     });
   }
@@ -1113,6 +1391,7 @@ function minify(value, options, partialMarkup) {
 
   function truncateBuffer(length) {
     buffer.length = Math.max(0, length);
+    bufferChanged(buffer.length);
     if (buffer.length <= openLtIndex) {
       openLtIndex = -1;
     }
@@ -1163,6 +1442,7 @@ function minify(value, options, partialMarkup) {
         var entryEnd = entry.lastIndexOf('>') + 1;
         if (entry.indexOf('<', entryEnd) !== -1) {
           buffer[i] = entry.slice(0, entryEnd) + entry.slice(entryEnd).replace(/</g, '&lt;');
+          bufferChanged(i);
         }
       }
     }
@@ -1216,7 +1496,7 @@ function minify(value, options, partialMarkup) {
   // put back what placeholders stand for
   function toSource(str) {
     if (uidPattern) {
-      str = str.replace(uidPattern, function(match, prefix, index) {
+      str = replaceWithSpaceBefore(str, uidPattern, function(match, prefix, index) {
         return ignoredCustomMarkupChunks[+index][0];
       });
     }
@@ -1228,9 +1508,28 @@ function minify(value, options, partialMarkup) {
     return str;
   }
 
+  // An entry of `buffer` up to `index` changed, which a walk passed over (see `trimFrom`)
+  function bufferChanged(index) {
+    if (index <= trimFrom) {
+      trimFrom = -1;
+    }
+  }
+
   // look for trailing whitespaces, bypass any inline tags
   function trimTrailingWhitespace(index, nextTag) {
-    for (var endTag = null; index >= 0 && _canTrimWhitespace(endTag); index--) {
+    var from = index;
+    var endTag = null;
+    for (; index >= 0 && _canTrimWhitespace(endTag); index--) {
+      if (index === trimFrom && trimStop < trimFrom) {
+        // On to where the last walk stopped, past what it passed over
+        index = trimStop;
+        if (trimRunEndTag !== null) {
+          endTag = trimRunEndTag;
+        }
+        if (index < 0 || !_canTrimWhitespace(endTag)) {
+          break;
+        }
+      }
       var str = buffer[index];
       var match = str.match(/^<\/([\w:-]+)>$/);
       if (match) {
@@ -1240,6 +1539,9 @@ function minify(value, options, partialMarkup) {
         break;
       }
     }
+    trimFrom = from;
+    trimStop = index;
+    trimRunEndTag = endTag;
   }
 
   // look for trailing whitespaces from previously processed text
@@ -1437,10 +1739,10 @@ function minify(value, options, partialMarkup) {
               }
               if (buffer.length > 1 && (!prevComment || !options.conservativeCollapse && / $/.test(currentChars))) {
                 var charsIndex = buffer.length - 2;
-                buffer[charsIndex] = buffer[charsIndex].replace(/\s+$/, function(trailingSpaces) {
-                  text = trailingSpaces + text;
-                  return '';
-                });
+                var charsTrimmed = trimSpaceEnd(buffer[charsIndex]);
+                text = buffer[charsIndex].slice(charsTrimmed.length) + text;
+                buffer[charsIndex] = charsTrimmed;
+                bufferChanged(charsIndex);
               }
             }
           }
@@ -1512,11 +1814,13 @@ function minify(value, options, partialMarkup) {
         text = text.replace(RE_LEGACY_ENTITIES, '&amp$1').replace(/</g, '&lt;');
       }
       if (uidPattern && options.collapseWhitespace && stackNoTrimWhitespace.length) {
-        text = text.replace(uidPattern, function(match, prefix, index) {
+        text = replaceWithSpaceBefore(text, uidPattern, function(match, prefix, index) {
           return ignoredCustomMarkupChunks[+index][0];
         });
       }
-      currentChars += text;
+      // Only whether there is text so far, and how it ends, counts (`/ $/`, `/\s$/`, `/(?:^|\s)$/`),
+      // so its last character stands for it, as testing ever longer text takes quadratic time
+      currentChars = (currentChars + text).slice(-1);
       if (text) {
         hasChars = true;
       }
@@ -1585,7 +1889,7 @@ function minify(value, options, partialMarkup) {
   }
 
   return joinResultSegments(buffer, options, uidPattern ? function(str) {
-    return str.replace(uidPattern, function(match, prefix, index, suffix) {
+    return replaceWithSpaceBefore(str, uidPattern, function(match, prefix, index, suffix) {
       var chunk = ignoredCustomMarkupChunks[+index][0];
       if (options.collapseWhitespace) {
         if (prefix !== '\t') {
