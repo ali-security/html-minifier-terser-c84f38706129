@@ -2839,6 +2839,63 @@ QUnit.test('processScripts', function(assert) {
   }), output);
 });
 
+QUnit.test('processScripts templates are kept as written where minifying would end or leave the element', function(assert) {
+  var processScripts = ['text/x-template'];
+  function wrap(content, tag) {
+    tag = tag || 'script';
+    return '<' + tag + ' type="text/x-template">' + content + '</' + tag + '><p>a</p>';
+  }
+  function withProcessScripts(options) {
+    var result = { processScripts: processScripts };
+    for (var key in options) {
+      result[key] = options[key];
+    }
+    return result;
+  }
+
+  [
+    ['<p title="&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt;">a</p>', { decodeEntities: true }],
+    ['<p title="&lt;/SCRIPT &gt;">a</p>', { decodeEntities: true }],
+    // `minifyCSS` reads style attributes decoded
+    ['<p style="content: \'&lt;/script&gt;\'">a</p>', { minifyCSS: true }],
+    // `<!--<script>` makes the parser skip the next `</script>`
+    ['<p title="&lt;!--&lt;script&gt;">a</p>', { decodeEntities: true }],
+    ['<!--a--><p title="&lt;!--&lt;script&gt;">a</p>', { decodeEntities: true }],
+    ['<p title="&lt;/style&gt;&lt;img src=x onerror=alert(1)&gt;">a</p>', { decodeEntities: true }, 'style']
+  ].forEach(function(test) {
+    var input = wrap(test[0], test[2]);
+    assert.equal(minify(input, withProcessScripts(test[1])), input);
+  });
+
+  // Text keeps `<` escaped and clean-css keeps CSS escapes as written, so these cannot end the element
+  [
+    ['<textarea>&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt;</textarea>', '<textarea>&lt;/script>&lt;img src=x onerror=alert(1)></textarea>', { decodeEntities: true }],
+    ['<title>&lt;/script&gt;</title>', '<title>&lt;/script></title>', { decodeEntities: true }],
+    ['<style>p::after { content: "\\3c/script>" }</style>', '<style>p::after{content:"\\3c/script>"}</style>', { minifyCSS: true }],
+    ['<p style="content: \'\\3c/script>\'">a</p>', '<p style="content:\'\\3c/script>\'">a</p>', { minifyCSS: true }],
+    ['<style>p::after { content: "\\3c!--\\3cscript>" }</style>', '<style>p::after{content:"\\3c!--\\3cscript>"}</style>', { minifyCSS: true }],
+    ['<textarea>&lt;/style&gt;</textarea>', '<textarea>&lt;/style></textarea>', { decodeEntities: true }, 'style']
+  ].forEach(function(test) {
+    assert.equal(minify(wrap(test[0], test[3]), withProcessScripts(test[2])), wrap(test[1], test[3]));
+  });
+
+  // What doesn't affect the element itself is still minified
+  assert.equal(
+    minify(wrap('<p title="&lt;/style&gt;&lt;/scripts&gt;&lt;script&gt;">a</p>'), { decodeEntities: true, processScripts: processScripts }),
+    wrap('<p title="</style></scripts><script>">a</p>')
+  );
+  ['<!--a-->', '<!-->', '<!--->'].forEach(function(comment) {
+    assert.equal(
+      minify(wrap('<p title="' + comment + '&lt;script&gt;">a</p>'), { decodeEntities: true, processScripts: processScripts }),
+      wrap('<p title="' + comment + '<script>">a</p>')
+    );
+  });
+  assert.equal(
+    minify(wrap('<p title="&lt;/script&gt;">a</p>', 'style'), { decodeEntities: true, processScripts: processScripts }),
+    wrap('<p title="</script>">a</p>', 'style')
+  );
+});
+
 QUnit.test('ignore', function(assert) {
   var input, output;
 

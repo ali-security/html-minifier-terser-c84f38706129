@@ -471,11 +471,44 @@ function cleanConditionalComment(comment, options) {
   }) : comment;
 }
 
-function processScript(text, options, currentAttrs) {
+// A tag name ends at whitespace, a slash, or the closing bracket, so `</scriptx>` names a
+// different element and leaves the body running
+var RE_SCRIPT_END = /<\/script(?=[\s/>])/i;
+// The `<` of a `style` end tag in CSS, which only decoded escapes can have put there
+var RE_STYLE_END = /<(?=\/style[\s/>])/i;
+
+// Whether content would end the `script` or `style` element holding it, or,
+// by way of `<script` after an open `<!--`, keep a `script` element from ending at its end tag
+// https://html.spec.whatwg.org/multipage/scripting.html#restrictions-for-contents-of-script-elements
+function breaksRawText(content, tag) {
+  if (tag !== 'script') {
+    return content.search(RE_STYLE_END) !== -1;
+  }
+  if (content.search(RE_SCRIPT_END) !== -1) {
+    return true;
+  }
+  var start = 0;
+  while ((start = content.indexOf('<!--', start)) !== -1) {
+    // The dashes of `<!--` may be those of `-->`, too (`<!-->`)
+    var end = content.indexOf('-->', start + 2);
+    if (/<script[\s/>]/i.test(end === -1 ? content.slice(start) : content.slice(start, end))) {
+      return true;
+    }
+    if (end === -1) {
+      return false;
+    }
+    start = end + 3;
+  }
+  return false;
+}
+
+function processScript(text, options, tag, currentAttrs) {
   for (var i = 0, len = currentAttrs.length; i < len; i++) {
     if (currentAttrs[i].name.toLowerCase() === 'type' &&
         options.processScripts.indexOf(currentAttrs[i].value) > -1) {
-      return minify(text, options);
+      // Minifying may decode what the template escapes for the element around it
+      var minified = minify(text, options);
+      return breaksRawText(minified, tag) ? text : minified;
     }
   }
   return text;
@@ -1315,7 +1348,7 @@ function minify(value, options, partialMarkup) {
         }
       }
       if (options.processScripts && specialContentTags(currentTag)) {
-        text = processScript(text, options, currentAttrs);
+        text = processScript(text, options, currentTag, currentAttrs);
       }
       if (isExecutableScript(currentTag, currentAttrs)) {
         text = options.minifyJS(text);
