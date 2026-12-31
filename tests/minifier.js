@@ -3863,51 +3863,213 @@ QUnit.test('escaped ampersands stay escaped where a custom fragment may complete
   });
 });
 
-QUnit.test('escaped template delimiters in style attributes stay escaped', function(assert) {
-  [
-    ['\'&lt;?= 1 ?&gt;\'; color: red', '\'&lt;?= 1 ?>\';color:red'],
-    ['\'&lt;%= 1 %&gt;\'; color: red', '\'&lt;%= 1 %>\';color:red'],
-    ['\'&lt;!-- htmlmin:ignore --&gt;\'; color: red', '\'&lt;!-- htmlmin:ignore -->\';color:red'],
-    // clean-css leaves CSS escapes as written
-    ['\'\\3c?= 1 ?&gt;\'; color: red', '\'\\3c?= 1 ?>\';color:red']
-  ].forEach(function(test) {
-    assert.equal(minify('<p style="--a: ' + test[0] + '">x</p>', { minifyCSS: true }), '<p style="--a:' + test[1] + '">x</p>');
-  });
-
-  // Delimiters that `ignoreCustomFragments` may name
-  [
-    ['&#123;&#123;', '&#125;&#125;'],
-    ['&lbrace;&percnt;', '&percnt;&rbrace;'],
-    ['&#x5b;&#x5b', '&#93;&#93;'],
-    ['&lt;&#35;', '&#35;&gt;']
-  ].forEach(function(delimiters) {
-    var output = minify('<p style="--a: \'' + delimiters[0] + ' a ' + delimiters[1] + '\'; width: 1%">x</p>', {
-      minifyCSS: function(css) {
-        return css.replace(/: /g, ':');
+QUnit.test('Keeps escaped template delimiters from becoming template code', function(assert) {
+  function combine() {
+    var result = {};
+    for (var i = 0; i < arguments.length; i++) {
+      for (var key in arguments[i]) {
+        result[key] = arguments[i][key];
       }
+    }
+    return result;
+  }
+  // Whether the output holds no opening template delimiter more often than the input
+  function formsNoDelimiters(input, output) {
+    return ['<%', '<?', '<#', '<@', '<!--#', '{{', '{%', '{#', '{!', '{$', '${', '#{', '@{', '*{', '[[', '[(', '[%', '[#'].every(function(open) {
+      return output.split(open).length <= input.split(open).length;
     });
-    assert.ok(!/\{\{|\{%|\[\[|<#/.test(output), output);
-    assert.ok(/--a:'/.test(output), output);
+  }
+  var js = { minifyJS: true };
+  var css = { minifyCSS: true };
+  var decodeEntities = { decodeEntities: true };
+  [
+    // Attributes
+    ['<p onclick="f( \'&lt;%= a %&gt;\' )">x</p>', js, '<p onclick=\'f("&lt;%= a %>")\'>x</p>'],
+    ['<p onclick="f( \'&lt;%= a %&gt;\' )">x</p>', decodeEntities, '<p onclick="f( \'&lt;%= a %>\' )">x</p>'],
+    ['<p onclick="f( \'&#123;&#123;a}}\' )">x</p>', combine(js, decodeEntities), '<p onclick=\'f("&#123;{a}}")\'>x</p>'],
+    ['<p style="--a: \'&lt;?= 1 ?&gt;\'; color: red">x</p>', css, '<p style="--a:\'&lt;?= 1 ?>\';color:red">x</p>'],
+    ['<p style="--a: \'&lt;!-- htmlmin:ignore --&gt;\'; color: red">x</p>', css, '<p style="--a:\'&lt;!-- htmlmin:ignore -->\';color:red">x</p>'],
+    // clean-css leaves CSS escapes as written
+    ['<p style="--a: \'\\3c?= 1 ?&gt;\'; color: red">x</p>', css, '<p style="--a:\'\\3c?= 1 ?>\';color:red">x</p>'],
+    ['<p style="--a: \'&#x5b;&#x5b a ]]\'; color: red">x</p>', css, '<p style="--a:\'&#91;[ a ]]\';color:red">x</p>'],
+    ['<p style="--a: \'\\7b\\7b a}}\'">x</p>', css, '<p style="--a:\'\\7b\\7b a}}\'">x</p>'],
+    ['<p style="--a: \'\\7b\\7b a}}\'">x</p>', combine(css, decodeEntities), '<p style="--a:\'\\7b\\7b a}}\'">x</p>'],
+    ['<p title="&lt;%= a %&gt;">x</p>', decodeEntities, '<p title="&lt;%= a %>">x</p>'],
+    ['<p title="{&#123;a}}">x</p>', decodeEntities, '<p title="&#123;{a}}">x</p>'],
+    ['<p title="&lcub;&percnt; a %}">x</p>', decodeEntities, '<p title="&#123;% a %}">x</p>'],
+    ['<p title="&lt;!--#exec cmd=\'a\' --&gt;">x</p>', decodeEntities, '<p title="&lt;!--#exec cmd=\'a\' -->">x</p>'],
+    // Text, which is written with `<` escaped
+    ['<p>&#123;&#123;a}}</p>', decodeEntities],
+    ['<title>&lt;%= a %&gt;</title>', decodeEntities, '<title>&lt;%= a %></title>'],
+    ['<textarea>&lt;?= a ?&gt;</textarea>', decodeEntities, '<textarea>&lt;?= a ?></textarea>'],
+    ['<noscript>&#123;&#123;a}}</noscript>', decodeEntities],
+    // Scripts
+    ['<script>f( "\\x3c%= a %>" )</script>', js],
+    ['<script>f( "\\x7b\\x7ba}}" )</script>', js],
+    ['<script type="module">f( "\\{\\{a}}" )</script>', js],
+    ['<script>f( "$\\{a}" )</script>', js],
+    ['<script>f( "{" + "{a}}" )</script>', js],
+    ['<script>f( "\\x7b\\x7ba}}", { b: "{{b}}" } )</script>', js],
+    ['<script type="text/x-template"><p>&#123;&#123;a}}</p></script>', combine(decodeEntities, { processScripts: ['text/x-template'] })],
+    // Style sheets, where clean-css leaves CSS escapes as written
+    ['<style>a::after{content: "\\3c %= a %>"}</style>', css, '<style>a::after{content:"\\3c %= a %>"}</style>'],
+    ['<style>a::after{content: "\\7b\\7b a}}"}</style>', css, '<style>a::after{content:"\\7b\\7b a}}"}</style>'],
+    ['<style>a{background: url("\\7b\\7b a}}")}</style>', css, '<style>a{background:url("\\7b\\7b a}}")}</style>'],
+    ['<style>[title="\\7b\\7b a}}"]{color: red}</style>', css, '<style>[title="\\7b\\7b a}}"]{color:red}</style>'],
+    ['<style>a{--a: \\3c%= a %>}</style>', css, '<style>a{--a:\\3c%= a %>}</style>'],
+    ['<p style="--a: \\3c%= a %>; color: red">x</p>', css, '<p style="--a:\\3c%= a %>;color:red">x</p>'],
+    ['<p style="--a: \\3c?= a ?>; color: red">x</p>', combine(css, decodeEntities), '<p style="--a:\\3c?= a ?>;color:red">x</p>'],
+    ['<p style="--a: \\40 raw(a); color: red">x</p>', combine(css, { ignoreCustomFragments: [/@(?:var|raw)\([^)]*\)/] }), '<p style="--a:\\40 raw(a);color:red">x</p>'],
+    // Next to the same template code, which is removed
+    ['<script>if (0) f("{{ a }}"); f( "\\x7b{ a }}" )</script>', js],
+    ['<script>if (0) f("{{ a }}"); f( "{" + "{ a }}" )</script>', js],
+    ['<style>a{font-family: "{{ a }}"; font-family: "\\7b\\7b  a }}"}</style>', css, '<style>a{font-family:"{{ a }}";font-family:"\\7b\\7b  a }}"}</style>'],
+    // SVG, whose scripts and style sheets are not decoded
+    ['<svg><script>f( "&#123;&#123;a}}" )</script></svg>', js, '<svg><script>f("&#123;&#123;a}}")</script></svg>'],
+    ['<svg><style>a{content: "&#123;&#123;a}}"}</style></svg>', css, '<svg><style>a{content:"&#123;&#123;a}}"}</style></svg>'],
+    // Next to the same template code
+    ['<script>f( "{{a}}", "\\x7b\\x7ba}}" )</script>', js],
+    ['<style>a{content: "{{a}}"}b{quotes: "\\7b\\7b a}}" ""}</style>', css, '<style>a{content:"{{a}}"}b{quotes:"\\7b\\7b a}}" ""}</style>'],
+    // Whitespace
+    ['<meta name="viewport" content="{ {a}}">', {}],
+    ['<p data-a="{\n{a}}">x</p>', { customAttrCollapse: /data-a/ }],
+    // Delimiters that only `ignoreCustomFragments` names
+    ['<p title="&#64;@a@@">x</p>', combine(decodeEntities, { ignoreCustomFragments: [/@@[\s\S]*?@@/] })],
+    ['<p title="&#64;raw(a)">x</p>', combine(decodeEntities, { ignoreCustomFragments: [/@(?:var|raw)\([^)]*\)/] })],
+    // Escaping would break `&amp;`
+    ['<p title="&amp;l&#116;;">x</p>', combine(decodeEntities, { ignoreCustomFragments: [/&(?:amp;)?lt;/] })],
+    // `&#128;` would be the euro sign
+    ['<p title="\x80&#64;a!!">x</p>', combine(decodeEntities, { ignoreCustomFragments: [/\x80@[\s\S]*?!!/] })],
+    ['<p title="&#64;raw(a)">x</p>', combine(decodeEntities, { ignoreCustomFragments: [/<%[\s\S]*?%>|@(?:var|raw)\([^)]*\)/] })],
+    ['<script>f( "\\x40@a@@" )</script>', combine(js, { ignoreCustomFragments: [/@@[\s\S]*?@@/] })]
+  ].forEach(function(test) {
+    assert.equal(minify(test[0], test[1]), test.length > 2 ? test[2] : test[0]);
   });
-  assert.equal(
-    minify('<p style="--a: \'&#123;&#123;a&#125;&#125;\'; color: #fff">x</p>', { minifyCSS: true }),
-    '<p style="--a:\'&#123;&#123;a&#125;&#125;\';color:#fff">x</p>'
-  );
 
-  // Blocks that are ignored are put back
-  var block = '<!-- htmlmin:ignore -->b<!-- htmlmin:ignore -->';
-  assert.equal(
-    minify('<p style="--a: \'a' + block + 'c &lt;!-- htmlmin:ignore --&gt;\'">x</p>', { minifyCSS: true }),
-    '<p style="--a:\'abc &lt;!-- htmlmin:ignore -->\'">x</p>'
-  );
-  assert.equal(
-    minify('<p style="--a: \'a' + block + 'c\'">x</p>', {
-      minifyCSS: function(css) {
-        return css.replace(': ', ':');
+  // Where clean-css, Terser, or the URL minifier leave escapes alone or encode what's escaped,
+  // what they write only has to hold no template delimiters the input doesn't (in style sheets,
+  // with whitespace not counting, as in `{ {`, though comments do, as in `{/**/{`)
+  [
+    ['<script>f( `{${"{a}}"}` )</script>', js],
+    ['<style>a{--a: \\24{a}}</style>', css],
+    ['<style>a{--a: \\5b/**/#a]}</style>', css],
+    ['<style>a{--a: {/**/{ a }}; --b: { { b }}}</style>', css, true],
+    ['<style>a{--a: {/**/#a#}}</style>', css, true],
+    ['<a href="https://example.com/{{a}}#{\n{b}}">x</a>', { minifyURLs: 'https://example.com/' }],
+    ['<a href="https://example.com/#{\n{a}}">x</a>', { minifyURLs: 'https://example.com/' }]
+  ].forEach(function(test) {
+    var output = minify(test[0], test[1]);
+    assert.ok(test[2] ? formsNoDelimiters(test[0].replace(/\s+/g, ''), output.replace(/\s+/g, '')) : formsNoDelimiters(test[0], output), output);
+  });
+  var custom = minify('<style>a{--a: \\53 TART a END}</style>', combine(css, { ignoreCustomFragments: [/START[\s\S]*?END/] }));
+  assert.ok(custom.indexOf('START') === -1, custom);
+
+  // Functions still get the values
+  [
+    ['<p onclick="f(\'&#123;&#123;a}}\')">x</p>', '<p onclick="0">x</p>', {
+      minifyJS: function(code) {
+        return code === 'f(\'{{a}}\')' ? '0' : code;
       }
-    }),
-    '<p style="--a:\'abc\'">x</p>'
+    }],
+    ['<p style="--a: \'&#123;&#123;a}}\'">x</p>', '<p style="--b:\'&#123;{a}}\'">x</p>', {
+      minifyCSS: function() {
+        return '--b:\'{{a}}\'';
+      }
+    }],
+    ['<a href="/&#123;&#123;a}}">x</a>', '<a href="/b">x</a>', combine(decodeEntities, {
+      minifyURLs: function(url) {
+        return url === '/{{a}}' ? '/b' : url;
+      }
+    })],
+    ['<a href="/{{a}}&#123;{a}}">x</a>', '<a href="/b">x</a>', combine(decodeEntities, {
+      minifyURLs: function() {
+        return '/b';
+      }
+    })],
+    ['<a href="/{{a}}&#123;{a}}">x</a>', '<a href="/{{a}}&#123;{a}}">x</a>', combine(decodeEntities, {
+      minifyURLs: function() {
+        return '/{{a}}';
+      }
+    })],
+    ['<a href="/{{a}}&#123;{b}}">x</a>', '<a href="/b/{{a}}">x</a>', combine(decodeEntities, {
+      minifyURLs: function() {
+        return '/b/{{a}}';
+      }
+    })],
+    ['<p onclick="f(\'{{a}}&#123;{b}}\')">x</p>', '<p onclick="g(\'{{a}}\')">x</p>', {
+      minifyJS: function() {
+        return 'g(\'{{a}}\')';
+      }
+    }]
+  ].forEach(function(test) {
+    assert.equal(minify(test[0], test[2]), test[1]);
+  });
+
+  // Decoding what forms no delimiter is fine
+  assert.equal(
+    minify('<p title="&quot;&lt;?php a() ?&gt;&quot; &copy&#123; &amp;lt; &amp; {{ b }}">x</p>', decodeEntities),
+    '<p title=\'"&lt;?php a() ?&gt;" \u00a9&#123; &amp;lt; & {{ b }}\'>x</p>'
   );
+  assert.equal(minify('<p onclick="f( \'\\x7b&#123;a}}\' )">x</p>', js), '<p onclick="f( \'\\x7b{a}}\' )">x</p>');
+});
+
+QUnit.test('Keeps text from forming template delimiters where what separates it is removed', function(assert) {
+  function repeat(text, count) {
+    return new Array(count + 1).join(text);
+  }
+  var a30 = repeat('a', 30);
+  var b30 = repeat('b', 30);
+  var a300 = repeat('a', 300);
+  [
+    ['<p>{<!-- a -->{a}}</p>', '<p>{&#123;a}}</p>', { removeComments: true }],
+    ['<p>{<!-- a --><b></b>{a}}</p>', '<p>{&#123;a}}</p>', { removeComments: true, removeEmptyElements: true }],
+    ['<p>&#123;<!-- a -->{a}}</p>', '<p>{&#123;a}}</p>', { removeComments: true, decodeEntities: true }],
+    ['<p>{a<!-- a -->{a}}</p>', '<p>{a{a}}</p>', { removeComments: true }],
+    ['<p>{<br><!-- a -->{a}}</p>', '<p>{<br>{a}}</p>', { removeComments: true }],
+    // Where only a comment can separate them
+    ['<p>A<!-- a -->&amp;xEND</p>', '<p>A<!---->&amp;xEND</p>', { removeComments: true, ignoreCustomFragments: [/A&[\s\S]*?END/] }],
+    ['<p>' + a300 + '<!-- a -->braw(a)</p>', '<p>' + a300 + '<!---->braw(a)</p>', { removeComments: true, ignoreCustomFragments: [/&#\d+;raw\([^)]*\)/] }],
+    // Not in template code itself
+    ['<pre>{<!-- a -->{{ a }}</pre>', '<pre>{{{ a }}</pre>', { removeComments: true, collapseWhitespace: true, ignoreCustomFragments: [/\{\{[\s\S]*?\}\}/] }],
+    ['<pre>' + a300 + '<!-- a -->@raw(a)</pre>', '<pre>' + a300 + '@raw(a)</pre>', { removeComments: true, collapseWhitespace: true, ignoreCustomFragments: [/@(?:var|raw)\([^)]*\)/] }],
+    ['<pre>@<!-- a -->raw(a)</pre>', '<pre>@&#114;aw(a)</pre>', { removeComments: true, collapseWhitespace: true, ignoreCustomFragments: [/@(?:var|raw)\([^)]*\)/] }],
+    // Across several texts, with a delimiter of any length, or none that's literal
+    ['<p>@<!-- a -->@<b></b>@a!!</p>', '<p>@@&#64;a!!</p>', { removeComments: true, removeEmptyElements: true, ignoreCustomFragments: [/@@@[\s\S]*?!!/] }],
+    ['<p>@' + a30 + '<!-- a -->' + b30 + '!!</p>', '<p>@' + a30 + '&#98;' + repeat('b', 29) + '!!</p>', { removeComments: true, ignoreCustomFragments: [new RegExp('@' + a30 + b30 + '[\\s\\S]*?!!')] }],
+    ['<p>@<!-- a -->raw(a)</p>', '<p>@&#114;aw(a)</p>', { removeComments: true, ignoreCustomFragments: [/@(?:var|raw)\([^)]*\)/] }],
+    ['<p>{<!-- a -->\uD83D\uDE00a!!</p>', '<p>{&#128512;a!!</p>', { removeComments: true, ignoreCustomFragments: [new RegExp('\\{\uD83D\uDE00[\\s\\S]*?!!')] }],
+    // Beyond what's looked at of the text before
+    ['<p>@' + a300 + '<!-- a -->raw(a)</p>', '<p>@' + a300 + '&#114;aw(a)</p>', { removeComments: true, ignoreCustomFragments: [/@a*raw\([^)]*\)/] }],
+    ['<p>' + a300 + '<!-- a -->@raw(a) b</p>', '<p>' + a300 + '@raw(a) &#98;</p>', { removeComments: true, ignoreCustomFragments: [/@a*raw\([^)]*\)/] }],
+    ['<p>' + a300 + '<!-- a -->b</p>', '<p>' + a300 + 'b</p>', { removeComments: true, ignoreCustomFragments: [/\{\{[^}]*\}\}/, /{%.*?%}/] }],
+    // With a character reference first
+    ['<p>@<!-- a -->&amp;raw(a)</p>', '<p>@&amp;&#114;aw(a)</p>', { removeComments: true, ignoreCustomFragments: [/@(?:a|&amp;)raw\([^)]*\)/] }]
+  ].forEach(function(test) {
+    assert.equal(minify(test[0], test[2]), test[1]);
+  });
+});
+
+QUnit.test('Minifies what holds template code or ordinary code next to escapes', function(assert) {
+  var all = { collapseWhitespace: true, decodeEntities: true, minifyCSS: true, minifyJS: true };
+  [
+    // Template code `ignoreCustomFragments` doesn't match
+    ['<p title="{{ a &amp;&amp; b }}">&copy; {{ a }}</p>', '<p title="{{ a && b }}">\u00a9 {{ a }}</p>', all],
+    ['<p style="--a: \'{{ a }}&#123;\'; color: red">x</p>', '<p style="--a:\'{{ a }}{\';color:red">x</p>', { minifyCSS: true }],
+    ['<script>f( "{{ a }}" + "b", "\\x41" )</script>', '<script>f("{{ a }}b","A")</script>', all],
+    ['<script>f( "{{", "}}", "\\x7b" )</script>', '<script>f("{{","}}","{")</script>', all],
+    ['<script>f( "[[\\"\\u003Cb>\\"]]" )</script>', '<script>f(\'[["<b>"]]\')</script>', all],
+    ['<style>a::after{content: "{{ a }}\\7b"}</style>', '<style>a::after{content:"{{ a }}\\7b"}</style>', all],
+    // Ordinary code
+    ['<script>f( [ [ 1, 2 ] ], "\\x5b", /\\[/ )</script>', '<script>f([[1,2]],"[",/\\[/)</script>', all],
+    ['<p onclick="f( [ [ 1 ] ], &quot;&#91;&quot; )">x</p>', '<p onclick=\'f([[1]],"[")\'>x</p>', all],
+    ['<style>@media print { #a { content: "\\7b" } .a\\:b { color: red } }</style>', '<style>@media print{#a{content:"\\7b"}.a\\:b{color:red}}</style>', all],
+    ['<style>.a\\* { color: red } .b\\{ { color: red }</style>', '<style>.a\\*{color:red}.b\\{{color:red}</style>', all],
+    ['<style>@media print { /* a */ #a { color: red } } b > */* b */ { color: red }</style>', '<style>@media print{#a{color:red}}b>*{color:red}</style>', all],
+    // Text that has no delimiters once escaped again
+    ['<p>&copy; &lt;?php a() ?&gt; &#123;</p>', '<p>\u00a9 &lt;?php a() ?> {</p>', all]
+  ].forEach(function(test) {
+    assert.equal(minify(test[0], test[2]), test[1]);
+  });
 });
 
 QUnit.test('tests from PHPTAL', function(assert) {
